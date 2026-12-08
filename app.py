@@ -627,7 +627,17 @@ def Page():
                     with solara.Card("各站可租車數"):
                         solara.FigurePlotly(figure, on_click=handle_chart_click)
 
-        table = filtered[
+        table_stations = filtered
+        has_selected_station = False
+        if selected_station_uid:
+            selected_rows = filtered.loc[
+                filtered["StationUID"].astype(str) == str(selected_station_uid)
+            ]
+            if not selected_rows.empty:
+                table_stations = selected_rows
+                has_selected_station = True
+
+        table = table_stations[
             [
                 "StationName.Zh_tw",
                 "StationID",
@@ -649,8 +659,16 @@ def Page():
                 "ServiceStatus": "服務狀態代碼",
             }
         )
-        table = table.sort_values("可租車數", ascending=False, na_position="last")
-        with solara.Card(f"站點資料表（{len(table):,} 站）"):
+        table = table.sort_values(
+            "可租車數", ascending=False, na_position="last"
+        ).reset_index(drop=True)
+        if has_selected_station:
+            solara.Button(
+                "顯示全部站點",
+                on_click=lambda: set_selected_station_uid(None),
+            )
+        table_title = "站點資料表（所選站點）" if has_selected_station else f"站點資料表（{len(table):,} 站）"
+        with solara.Card(table_title):
             solara.DataFrame(table, items_per_page=12, scrollable=True)
 
         solara.Markdown(

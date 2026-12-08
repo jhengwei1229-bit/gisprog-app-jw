@@ -151,16 +151,20 @@ def _錯誤說明(e):
 
 def _更新站點(快取, 縣市, 現在):
     """站點資料超過 24 小時才重抓；抓不到就沿用舊的，連舊的都沒有就讀快照。"""
+    if 現在 < 快取.get("站點下次更新", 現在):
+        return
     if "站點" in 快取 and 現在 - 快取["站點時間"] < timedelta(hours=站點快取小時):
         return
     try:
         快取["站點"] = _整理站點(_呼叫("Station", 縣市, 站點欄位))
+        快取["站點時間"] = 現在
+        快取.pop("站點下次更新", None)
     except Exception as e:
         print("站點資料取得失敗：", repr(e), flush=True)
+        快取["站點下次更新"] = 現在 + timedelta(minutes=失敗後等幾分鐘)
         if "站點" in 快取:
             return
         快取["站點"] = _整理站點(_讀快照("Station", 縣市))
-    快取["站點時間"] = 現在
 
 
 def _更新即時(快取, 縣市, 現在):
