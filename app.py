@@ -1,4 +1,4 @@
-"""屏東縣 YouBike 站點快照地圖。
+"""屏東縣 YouBike 即時監控地圖。
 
 將本檔放在 GISprog 專案根目錄，執行：solara run app.py
 可用環境變數 YOUBIKE_PROJECT_ROOT、YOUBIKE_STATION_CSV 與
@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timedelta, timezone
+import threading
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,23 +18,16 @@ import geopandas as gpd
 import leafmap.leafmap as leafmap
 import pandas as pd
 import plotly.express as px
-import requests
 import solara
 from ipyleaflet import FullScreenControl, GeoJSON, ScaleControl
 from shapely.geometry import Point
 
+import tdx
 
-# TDX 屏東縣公共自行車即時可用量；每個瀏覽器工作階段只載入一次。
-AVAILABILITY_API = (
-    "https://tdx.transportdata.tw/api/basic/v2/Bike/Availability/City/"
-    "PingtungCounty"
-)
-TDX_TOKEN_API = (
-    "https://tdx.transportdata.tw/auth/realms/TDXConnect/"
-    "protocol/openid-connect/token"
-)
 TAIPEI_TZ = timezone(timedelta(hours=8))
 ALL_TOWNS = "屏東縣（全縣）"
+COUNTY_CODE = "PingtungCounty"
+MAP_STATION_LAYER = "YouBike 站點（點擊查看）"
 
 
 def _project_root() -> Path:
@@ -157,8 +151,6 @@ def _load_static_data() -> dict[str, Any]:
         raise ValueError("鄉鎮界線中找不到屏東縣，請確認圖層編碼及欄位內容。")
 
     pingtung = pingtung.to_crs("EPSG:4326").reset_index(drop=True)
-    stations = _assign_townships(stations, pingtung)
-
     catalog_time = None
     snapshot_time_field = "快照時間（台北）"
     if snapshot_time_field in stations.columns and not stations.empty:
@@ -179,112 +171,43 @@ def _load_static_data_safe() -> dict[str, Any]:
         return {"data": None, "error": str(error)}
 
 
-def _get_tdx_access_token() -> str:
-    """使用環境變數中的 TDX 憑證取得存取權杖。"""
-    client_id = os.getenv("TDX_CLIENT_ID")
-    client_secret = os.getenv("TDX_CLIENT_SECRET")
-    if not client_id or not client_secret:
-        raise RuntimeError(
-            "尚未設定 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET。"
-            "請在 Render 的 Environment 設定這兩個值。"
-        )
+def _prepare_current_stations(
+    current: pd.DataFrame,
+    catalog: pd.DataFrame,
+    towns: gpd.GeoDataFrame,
+) -> pd.DataFrame:
+    """把老師資料層欄位轉成期中 App 使用的欄位，再以新座標配對鄉鎮。"""
+    required_fields = {
+        "StationUID",
+        "站名",
+        "經度",
+        "緯度",
+        "車柱數",
+        "可借車",
+        "可還空位",
+        "ServiceStatus",
+        "狀態",
+    }
+    missing_fields = required_fields.difference(current.columns)
+    if missing_fields:
+        raise ValueError(f"TDX 資料層缺少必要欄位：{', '.join(sorted(missing_fields))}")
 
-    response = requests.post(
-        TDX_TOKEN_API,
-        data={
-            "grant_type": "client_credentials",
-            "client_id": client_id,
-            "client_secret": client_secret,
-        },
-        timeout=25,
-    )
-    response.raise_for_status()
-    access_token = response.json().get("access_token")
-    if not access_token:
-        raise ValueError("TDX OAuth 回應中沒有 access_token。")
-    return access_token
-
-
-def _load_availability_snapshot() -> dict[str, Any]:
-    """從 TDX 取得一筆車況快照，不在頁面內輪詢更新。"""
-    requested_at = datetime.now(timezone.utc).astimezone(TAIPEI_TZ)
-    try:
-        access_token = _get_tdx_access_token()
-        response = requests.get(
-            AVAILABILITY_API,
-            params={"$format": "JSON"},
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "User-Agent": "Pingtung-YouBike-Snapshot-App/1.0",
-            },
-            timeout=25,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        if isinstance(payload, dict):
-            records = payload.get("value", payload.get("records", []))
-        else:
-            records = payload
-        if not isinstance(records, list):
-            raise ValueError("TDX 回傳格式不是站點清單。")
-
-        availability = pd.DataFrame.from_records(records)
-        required_fields = {
-            "StationUID",
-            "AvailableRentBikes",
-            "AvailableReturnBikes",
+    # 新資料層的「可借車」就是舊程式的 AvailableRentBikes；
+    # 「可還空位」則對應 AvailableReturnBikes。
+    stations = current.rename(
+        columns={
+            "站名": "StationName.Zh_tw",
+            "經度": "StationPosition.PositionLon",
+            "緯度": "StationPosition.PositionLat",
+            "車柱數": "BikesCapacity",
+            "可借車": "AvailableRentBikes",
+            "可還空位": "AvailableReturnBikes",
         }
-        missing = required_fields.difference(availability.columns)
-        if missing:
-            raise ValueError(f"TDX 回應缺少必要欄位：{', '.join(sorted(missing))}")
-
-        availability["StationUID"] = availability["StationUID"].astype(str).str.strip()
-        for column in ("AvailableRentBikes", "AvailableReturnBikes", "ServiceStatus"):
-            if column in availability.columns:
-                availability[column] = pd.to_numeric(availability[column], errors="coerce")
-
-        source_update_time = None
-        for column in ("SrcUpdateTime", "UpdateTime"):
-            if column in availability.columns:
-                parsed = pd.to_datetime(availability[column], errors="coerce", utc=True).dropna()
-                if not parsed.empty:
-                    source_update_time = parsed.max().tz_convert(TAIPEI_TZ).isoformat()
-                    break
-
-        return {
-            "data": availability.drop_duplicates("StationUID", keep="last"),
-            "captured_at": requested_at.isoformat(),
-            "source_update_time": source_update_time,
-            "error": None,
-        }
-    except Exception as error:
-        return {
-            "data": pd.DataFrame(),
-            "captured_at": requested_at.isoformat(),
-            "source_update_time": None,
-            "error": str(error),
-        }
-
-
-def _join_snapshot(stations: pd.DataFrame, availability: pd.DataFrame) -> pd.DataFrame:
-    """以 TDX StationUID 將快照車況接回站點清冊。"""
-    if availability.empty or "StationUID" not in availability.columns:
-        result = stations.copy()
-        for column in ("AvailableRentBikes", "AvailableReturnBikes", "ServiceStatus"):
-            result[column] = pd.NA
-        return result
-
-    selected_fields = ["StationUID", "AvailableRentBikes", "AvailableReturnBikes"]
-    if "ServiceStatus" in availability.columns:
-        selected_fields.append("ServiceStatus")
-    result = stations.merge(
-        availability[selected_fields].drop_duplicates("StationUID", keep="last"),
-        on="StationUID",
-        how="left",
-    )
-    if "ServiceStatus" not in result.columns:
-        result["ServiceStatus"] = pd.NA
-    return result
+    ).copy()
+    catalog_ids = catalog[["StationUID", "StationID"]].drop_duplicates("StationUID")
+    stations = stations.merge(catalog_ids, on="StationUID", how="left")
+    stations["鄉鎮市區"] = _assign_townships(stations, towns)["鄉鎮市區"]
+    return stations
 
 
 def _map_feature_collection(stations: pd.DataFrame) -> dict[str, Any]:
@@ -299,10 +222,15 @@ def _map_feature_collection(stations: pd.DataFrame) -> dict[str, Any]:
         station_uid = str(row["StationUID"])
         station_name = str(row["StationName.Zh_tw"])
         available = row.get("AvailableRentBikes")
+        returns = row.get("AvailableReturnBikes")
         if pd.isna(available):
             available = None
         else:
             available = int(available)
+        if pd.isna(returns):
+            returns = None
+        else:
+            returns = int(returns)
         features.append(
             {
                 "type": "Feature",
@@ -314,6 +242,8 @@ def _map_feature_collection(stations: pd.DataFrame) -> dict[str, Any]:
                     "StationUID": station_uid,
                     "StationName": station_name,
                     "AvailableRentBikes": available,
+                    "AvailableReturnBikes": returns,
+                    "狀態": row["狀態"],
                 },
             }
         )
@@ -372,28 +302,43 @@ def _build_map(
         )
     )
 
-    point_data = _map_feature_collection(stations)
-
     def station_style(feature: dict[str, Any]) -> dict[str, Any]:
-        value = feature.get("properties", {}).get("AvailableRentBikes")
-        if value is None:
-            color = "#64748b"
-        elif value == 0:
-            color = "#dc2626"
-        elif value <= 5:
-            color = "#f59e0b"
-        else:
-            color = "#16a34a"
-        return {
-            "color": "#ffffff",
-            "weight": 1,
-            "fillColor": color,
-            "fillOpacity": 0.9,
+        status = feature.get("properties", {}).get("狀態")
+        styles = {
+            "空車": {
+                "radius": 7,
+                "color": "#000000",
+                "weight": 1,
+                "fillColor": "#D55E00",
+                "fillOpacity": 0.95,
+            },
+            "滿站": {
+                "radius": 7,
+                "color": "#0072B2",
+                "weight": 3,
+                "fillColor": "#FFFFFF",
+                "fillOpacity": 0.7,
+            },
+            "暫停營運": {
+                "radius": 5,
+                "color": "#000000",
+                "weight": 1.5,
+                "dashArray": "2 3",
+                "fillOpacity": 0,
+            },
+            "正常": {
+                "radius": 4,
+                "color": "#777777",
+                "weight": 1,
+                "fillColor": "#CCCCCC",
+                "fillOpacity": 0.8,
+            },
         }
+        return styles.get(status, styles["正常"])
 
     station_layer = GeoJSON(
-        data=point_data,
-        name="YouBike 站點（點擊查看）",
+        data=_map_feature_collection(stations),
+        name=MAP_STATION_LAYER,
         point_style={"radius": 7},
         style_callback=station_style,
     )
@@ -409,6 +354,15 @@ def _build_map(
     map_widget.add_control(FullScreenControl(position="topleft"))
     map_widget.add_layer_control()
     return map_widget
+
+
+def _update_map_station_data(map_widget: leafmap.Map, stations: pd.DataFrame) -> None:
+    """更新既有站點圖層，不重建地圖，保留使用者的縮放與位置。"""
+    for layer in map_widget.layers:
+        if getattr(layer, "name", None) == MAP_STATION_LAYER:
+            layer.data = _map_feature_collection(stations)
+            return
+    raise ValueError(f"地圖中找不到站點圖層：{MAP_STATION_LAYER}")
 
 
 def _build_map_safe(
@@ -433,15 +387,58 @@ def _availability_text(value: Any) -> str:
     return f"{int(value):,}"
 
 
+def use_定時檢查(seconds: int) -> int:
+    """頁面開啟時定時重讀全站快取；頁面結束後計時工作也會取消。"""
+    refresh_count, set_refresh_count = solara.use_state(0)
+
+    def update_page(cancel: threading.Event) -> None:
+        while not cancel.wait(seconds):
+            set_refresh_count(lambda count: count + 1)
+
+    solara.use_thread(update_page, dependencies=[])
+    return refresh_count
+
+
+def _show_data_freshness(result: dict[str, Any]) -> None:
+    """明確區分快照、即時資料和 API 更新失敗時保留的舊資料。"""
+    update_time = _display_time(result["資料時間"])
+    next_update = _display_time(result["下次更新"])
+    captured_at = result["抓取時間"]
+
+    if result["錯誤"] and captured_at is None:
+        solara.Warning(
+            f"{result['錯誤']}。目前沒有成功的即時資料，畫面改用隨附快照；"
+            f"TDX UpdateTime 為 {update_time}。"
+        )
+    elif result["錯誤"]:
+        solara.Warning(
+            f"{result['錯誤']}。目前保留上次成功資料（取得時間：{_display_time(captured_at)}），"
+            f"不是最新即時狀況；下次預計重試：{next_update}。"
+        )
+    elif captured_at is None:
+        solara.Info(
+            "開發／快照模式：目前讀取隨附快照，沒有呼叫 TDX API。"
+            f"TDX UpdateTime：{update_time}。"
+        )
+    else:
+        solara.Info(
+            f"TDX UpdateTime：{update_time}；本次取得時間：{_display_time(captured_at)}；"
+            f"下次預計更新：{next_update}。即時車況快取有效 {tdx.快取分鐘} 分鐘。"
+        )
+
+
 @solara.component
 def Page():
-    # 每個瀏覽器工作階段各載入一次檔案與車況快照。
+    refresh_count = use_定時檢查(60)
     static_response = solara.use_memo(_load_static_data_safe, dependencies=[])
-    snapshot_result = solara.use_memo(_load_availability_snapshot, dependencies=[])
+    tdx_result = solara.use_memo(
+        lambda: tdx.取得即時資料(COUNTY_CODE),
+        dependencies=[refresh_count],
+    )
     selected_town, set_selected_town = solara.use_state(ALL_TOWNS)
     selected_station_uid, set_selected_station_uid = solara.use_state(None)
 
-    solara.Title("屏東縣 YouBike 車況地圖")
+    solara.Title("屏東縣 YouBike 即時監控")
 
     if static_response["error"]:
         solara.Error(f"讀取站點或鄉鎮界線失敗：{static_response['error']}")
@@ -449,9 +446,10 @@ def Page():
 
     static_result = static_response["data"]
     towns = static_result["towns"]
-    all_stations = _join_snapshot(
+    all_stations = _prepare_current_stations(
+        tdx_result["表"],
         static_result["stations"],
-        snapshot_result["data"],
+        towns,
     )
     town_options = [ALL_TOWNS] + sorted(
         towns["TOWNNAME"].astype(str).str.strip().dropna().unique().tolist()
@@ -473,14 +471,17 @@ def Page():
         dependencies=[selected_town],
     )
 
+    if not map_response["error"]:
+        _update_map_station_data(map_response["map"], filtered)
+
     def change_town(value: str) -> None:
         set_selected_town(value)
         set_selected_station_uid(None)
 
     with solara.Column(gap="12px"):
         solara.Markdown(
-            "# 屏東縣 YouBike 站點快照\n"
-            "選擇鄉鎮市區後，地圖、站點表格與可租車數圖表會同步篩選。"
+            "# 屏東縣 YouBike 即時監控\n"
+            "選擇鄉鎮市區後，地圖、站點表格、可租車數圖表與狀態統計會同步篩選。"
         )
         with solara.ColumnsResponsive(12, medium=6):
             solara.Select(
@@ -490,23 +491,19 @@ def Page():
                 on_value=change_town,
             )
             solara.Markdown(
-                f"**資料來源**：TDX 屏東縣 YouBike 可用量 API  "
-                f"**車況快照載入時間**：{_display_time(snapshot_result['captured_at'])}  "
-                f"**API 資料更新時間**：{_display_time(snapshot_result['source_update_time'])}  "
-                f"**站點清冊時間**：{_display_time(static_result['catalog_time'])}"
+                "**資料來源**：運輸資料流通服務平臺（TDX）屏東縣 YouBike 站點與即時車位資料  \n"
+                f"**TDX UpdateTime**：{_display_time(tdx_result['資料時間'])}  \n"
+                f"**下次預計更新**：{_display_time(tdx_result['下次更新'])}  \n"
+                f"**本次啟動後 TDX API 呼叫次數**：{tdx_result['呼叫次數']}  \n"
+                f"**期中作品站點清冊時間**：{_display_time(static_result['catalog_time'])}"
             )
 
-        if snapshot_result["error"]:
+        _show_data_freshness(tdx_result)
+        if tdx_result["沒有座標"]:
             solara.Warning(
-                "本次無法取得 TDX 車況快照；站點與容量仍可檢視，"
-                f"可租車數將顯示為空白。原因：{snapshot_result['error']}"
+                f"有 {tdx_result['沒有座標']} 個 TDX 車況站點找不到站點座標，"
+                "這些站不會顯示在地圖上。"
             )
-        else:
-            matched_count = int(filtered["AvailableRentBikes"].notna().sum())
-            if matched_count < len(filtered):
-                solara.Warning(
-                    f"本區有 {len(filtered) - matched_count} 個站點未配對到車況資料。"
-                )
 
         available = pd.to_numeric(filtered["AvailableRentBikes"], errors="coerce")
         capacity = pd.to_numeric(filtered["BikesCapacity"], errors="coerce")
@@ -522,6 +519,29 @@ def Page():
             with solara.Card("站點總容量"):
                 solara.Markdown(f"## {total_capacity}")
 
+        status_values = filtered["狀態"]
+        operating_count = int((status_values != "暫停營運").sum())
+        empty_count = int((status_values == "空車").sum())
+        full_count = int((status_values == "滿站").sum())
+        paused_count = int((status_values == "暫停營運").sum())
+        normal_count = int((status_values == "正常").sum())
+        empty_ratio = "—" if operating_count == 0 else f"{empty_count / operating_count:.1%}"
+        full_ratio = "—" if operating_count == 0 else f"{full_count / operating_count:.1%}"
+
+        with solara.ColumnsResponsive(12, small=6, medium=3):
+            with solara.Card("正常營運"):
+                solara.Markdown(f"## {normal_count:,} 站")
+            with solara.Card("空車"):
+                solara.Markdown(f"## {empty_count:,} 站（{empty_ratio}）")
+            with solara.Card("滿站"):
+                solara.Markdown(f"## {full_count:,} 站（{full_ratio}）")
+            with solara.Card("暫停營運"):
+                solara.Markdown(f"## {paused_count:,} 站")
+        solara.Markdown(
+            f"空車與滿站比例的分母是營運中的站：{operating_count:,} 站"
+            "（不含暫停營運站）。"
+        )
+
         if map_response["error"]:
             solara.Error(f"建立地圖失敗：{map_response['error']}")
             return
@@ -530,8 +550,9 @@ def Page():
             with solara.Card("屏東縣站點地圖"):
                 solara.display(map_response["map"])
                 solara.Markdown(
-                    "站點顏色：綠色表示可租車數大於 5，橘色為 1–5，"
-                    "紅色為 0，灰色表示沒有車況資料。點擊站點可查看詳細資料。"
+                    "圖例：● 空車（實心橘點）；○ 滿站（空心藍圈）；"
+                    "◌ 暫停營運（黑色虛線圈）；• 正常（灰色小點）。"
+                    "點擊站點可查看詳細資料；每 60 秒更新圖層時會保留地圖縮放位置。"
                 )
 
             with solara.Column(gap="12px"):
@@ -554,6 +575,7 @@ def Page():
                         solara.Markdown(
                             f"### {name}\n"
                             f"- 鄉鎮市區：{station.get('鄉鎮市區', '未匹配')}\n"
+                            f"- 目前狀態：**{station.get('狀態', '未提供')}**\n"
                             f"- 可租車數：**{available_bikes}**\n"
                             f"- 可還車位：{return_bikes}\n"
                             f"- 站點容量：{_availability_text(station.get('BikesCapacity'))}\n"
@@ -608,7 +630,9 @@ def Page():
         table = filtered[
             [
                 "StationName.Zh_tw",
+                "StationID",
                 "鄉鎮市區",
+                "狀態",
                 "AvailableRentBikes",
                 "AvailableReturnBikes",
                 "BikesCapacity",
@@ -618,7 +642,7 @@ def Page():
         table = table.rename(
             columns={
                 "StationName.Zh_tw": "站名",
-                "鄉鎮市區": "鄉鎮市區",
+                "StationID": "站點編號",
                 "AvailableRentBikes": "可租車數",
                 "AvailableReturnBikes": "可還車位",
                 "BikesCapacity": "站點容量",
@@ -630,8 +654,8 @@ def Page():
             solara.DataFrame(table, items_per_page=12, scrollable=True)
 
         solara.Markdown(
-            "車況資料在每次開啟頁面時載入一次；切換行政區不會重新抓取。"
-            "重新整理頁面會取得另一筆快照。地圖底圖為 OpenStreetMap。"
+                "頁面每 60 秒重新檢查全站共用快取；即時車況快取有效 10 分鐘，"
+                "因此檢查計時器不代表每 60 秒都會呼叫 TDX。地圖底圖為 OpenStreetMap。"
         )
 
 

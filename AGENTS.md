@@ -3,7 +3,7 @@
 ## 專案背景
 
 - 這是彰師大地理系「地理資訊系統運用程式」學生的個人 App repo，使用者是正在學習 Python 與 GIS 程式設計的大學部學生。
-- 用 [Solara](https://solara.dev/) 開發網頁 App，在 **GitHub Codespaces** 開發，之後部署到 HuggingFace Spaces（Docker）。
+- 用 [Solara](https://solara.dev/) 開發網頁 App，在 **GitHub Codespaces** 開發，之後部署到 Render（Docker）。
 - 執行方式：`solara run app.py`，預設在 8765 埠。
 
 ## 檔案結構
@@ -11,7 +11,7 @@
 - `app.py`：App 主程式。
 - `data/`：App 使用的資料。**唯讀：禁止修改、覆寫、刪除、移動或重新命名。** 要換資料時，由我自己放檔案進來。
 - `requirements.txt`：套件清單，**每個套件都要固定版本**（`套件==版本`）。
-- `Dockerfile`：部署到 HuggingFace Spaces 用。
+- `Dockerfile`：部署到 Render 用；Render 的 `PORT` 設為 `7860`。
 - `.devcontainer/`：Codespaces 的環境設定。
 
 ## 程式撰寫規則
@@ -22,7 +22,7 @@
 4. 讀檔放在元件外面，不要每次操作都重新讀檔。
 5. 讀 CSV 時，`sno`、`act` 這類代碼欄位要指定為字串（`dtype={"sno": str, "act": str}`）。
 6. 需要新增套件時，先說明理由並取得我的同意，再寫進 `requirements.txt` 並固定版本。
-7. **API 金鑰、token、密碼不得寫進程式碼或 commit。** 需要時從環境變數讀取（Codespaces secrets、HuggingFace Space Secrets）。
+7. **API 金鑰、token、密碼不得寫進程式碼或 commit。** 需要時從環境變數讀取（Codespaces secrets、Render 環境變數）。
 
 ## 資料判讀原則
 
@@ -35,3 +35,11 @@
 - 執行安裝套件、刪除檔案或其他 shell 指令前，先說明這個指令做什麼。
 - **不要自己執行 `git commit`、`git push`、`git reset`。** 改完後告訴我改了哪些檔案，由我看過 `git diff` 再自己 commit。
 - 提出建議時附上理由，讓我能判斷要採納、拒絕或修改。
+## TDX 額度規則（基礎會員每月 3 點，每把金鑰每分鐘 5 次）
+
+1. **金鑰只從環境變數讀取**（`TDX_CLIENT_ID`、`TDX_CLIENT_SECRET`），不得寫進程式碼、README、測試檔或 commit。
+2. **開發時不要呼叫 API。** 環境變數 `TDX_MODE` 不是 `live` 時讀 `data/snapshot/`。Solara 每次熱重載都會清掉記憶體裡的快取，開發時直接呼叫 API 會大量扣點。
+3. **快取是全站共用的**（寫在 `tdx.py` 的模組層級），即時資料至少 10 分鐘才呼叫一次。不要改成每位使用者各一份，也不要把 `快取分鐘` 改小；需要改時，先說明理由與額度估算並取得我的同意。
+4. **不要寫背景輪詢**（伺服器啟動就開始、沒人看也在跑的 `while True`、`threading.Timer`、排程）。頁面的自動更新只能跟著使用者的頁面走（`use_定時檢查`），而且只是重新讀快取。
+5. 呼叫 TDX 一律加 `Accept-Encoding: gzip` 與 `$select`。
+6. API 失敗時，畫面要顯示最後一次成功的資料，並清楚標示資料時間與失敗原因，不能讓使用者把舊資料當成即時資料。
