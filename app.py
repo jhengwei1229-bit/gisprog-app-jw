@@ -278,6 +278,7 @@ def _build_map(
         scroll_wheel_zoom=True,
         tap=True,
     )
+    map_widget.remove_layer(map_widget.layers[0])
     map_widget.layout.width = "100%"
     map_widget.layout.height = "500px"
 
@@ -673,7 +674,7 @@ def Page():
 
         solara.Markdown(
                 "頁面每 60 秒重新檢查全站共用快取；即時車況快取有效 10 分鐘，"
-                "因此檢查計時器不代表每 60 秒都會呼叫 TDX。地圖底圖為 OpenStreetMap。"
+                "因此檢查計時器不代表每 60 秒都會呼叫 TDX。地圖不載入底圖，只顯示鄉鎮界線與站點。"
         )
 
 
