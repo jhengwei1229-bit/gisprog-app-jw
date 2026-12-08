@@ -440,6 +440,53 @@ def Page():
     selected_station_uid, set_selected_station_uid = solara.use_state(None)
 
     solara.Title("屏東縣 YouBike 即時監控")
+    solara.Style(
+        """
+        @media (max-width: 600px) {
+            .mobile-app {
+                box-sizing: border-box;
+                width: 100%;
+                max-width: 100%;
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
+            .mobile-app,
+            .mobile-app * {
+                box-sizing: border-box;
+                min-width: 0;
+            }
+            .mobile-app .v-row {
+                width: 100%;
+                max-width: 100%;
+                margin-left: 0;
+                margin-right: 0;
+            }
+            .mobile-app .v-col,
+            .mobile-app .v-card,
+            .mobile-app .v-alert {
+                width: 100%;
+                max-width: 100%;
+            }
+            .mobile-app .v-alert__content,
+            .mobile-app .v-alert__content > *,
+            .mobile-app p,
+            .mobile-app .v-card-title,
+            .mobile-app .v-card-text {
+                white-space: normal;
+                overflow-wrap: anywhere;
+            }
+            .mobile-app .leaflet-container,
+            .mobile-app .js-plotly-plot {
+                width: 100% !important;
+                max-width: 100% !important;
+            }
+            .mobile-app .v-data-table__wrapper {
+                max-width: 100%;
+                overflow-x: auto;
+            }
+        }
+        """
+    )
 
     if static_response["error"]:
         solara.Error(f"讀取站點或鄉鎮界線失敗：{static_response['error']}")
@@ -479,7 +526,11 @@ def Page():
         set_selected_town(value)
         set_selected_station_uid(None)
 
-    with solara.Column(gap="12px"):
+    with solara.Column(
+        gap="12px",
+        classes=["mobile-app"],
+        style={"width": "100%", "maxWidth": "100%", "minWidth": "0"},
+    ):
         solara.Markdown(
             "# 屏東縣 YouBike 即時監控\n"
             "選擇鄉鎮市區後，地圖、站點表格、可租車數圖表與狀態統計會同步篩選。"
