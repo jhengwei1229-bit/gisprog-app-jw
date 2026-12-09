@@ -321,7 +321,7 @@ def _build_map(
                 "fillOpacity": 0.7,
             },
             "暫停營運": {
-                "radius": 5,
+                "radius": 6,
                 "color": "#000000",
                 "weight": 1.5,
                 "dashArray": "2 3",
@@ -386,6 +386,44 @@ def _availability_text(value: Any) -> str:
     if value is None or pd.isna(value):
         return "—"
     return f"{int(value):,}"
+
+
+def _show_station_legend() -> None:
+    """用文字、顏色與圓點樣式說明站點狀態。"""
+    items = [
+        ("空車", 13, "#D55E00", "#000000", "solid"),
+        ("滿站", 13, "#FFFFFF", "#0072B2", "solid"),
+        ("暫停營運", 11, "transparent", "#000000", "dashed"),
+        ("正常", 8, "#CCCCCC", "#777777", "solid"),
+    ]
+    with solara.Div(
+        style={
+            "display": "flex",
+            "flexWrap": "wrap",
+            "alignItems": "center",
+            "gap": "8px 16px",
+        }
+    ):
+        for label, size, fill_color, border_color, border_style in items:
+            with solara.Div(
+                style={
+                    "display": "inline-flex",
+                    "alignItems": "center",
+                    "gap": "6px",
+                }
+            ):
+                solara.Div(
+                    style={
+                        "width": f"{size}px",
+                        "height": f"{size}px",
+                        "flex": "0 0 auto",
+                        "boxSizing": "border-box",
+                        "borderRadius": "50%",
+                        "border": f"2px {border_style} {border_color}",
+                        "backgroundColor": fill_color,
+                    }
+                )
+                solara.Div(label, style={"fontSize": "14px"})
 
 
 def use_定時檢查(seconds: int) -> int:
@@ -601,9 +639,8 @@ def Page():
         with solara.ColumnsResponsive(12, large=[7, 5]):
             with solara.Card("屏東縣站點地圖"):
                 solara.display(map_response["map"])
+                _show_station_legend()
                 solara.Markdown(
-                    "圖例：● 空車（實心橘點）；○ 滿站（空心藍圈）；"
-                    "◌ 暫停營運（黑色虛線圈）；• 正常（灰色小點）。"
                     "點擊站點可查看詳細資料；每 60 秒更新圖層時會保留地圖縮放位置。"
                 )
 
