@@ -399,8 +399,8 @@ def _show_station_legend() -> None:
     with solara.Div(
         style={
             "display": "flex",
-            "flexWrap": "wrap",
-            "alignItems": "center",
+            "flex-wrap": "wrap",
+            "align-items": "center",
             "gap": "8px 16px",
         }
     ):
@@ -408,7 +408,7 @@ def _show_station_legend() -> None:
             with solara.Div(
                 style={
                     "display": "inline-flex",
-                    "alignItems": "center",
+                    "align-items": "center",
                     "gap": "6px",
                 }
             ):
@@ -417,13 +417,13 @@ def _show_station_legend() -> None:
                         "width": f"{size}px",
                         "height": f"{size}px",
                         "flex": "0 0 auto",
-                        "boxSizing": "border-box",
-                        "borderRadius": "50%",
+                        "box-sizing": "border-box",
+                        "border-radius": "50%",
                         "border": f"2px {border_style} {border_color}",
-                        "backgroundColor": fill_color,
+                        "background-color": fill_color,
                     }
                 )
-                solara.Div(label, style={"fontSize": "14px"})
+                solara.Div(label, style={"font-size": "14px"})
 
 
 def use_定時檢查(seconds: int) -> int:
