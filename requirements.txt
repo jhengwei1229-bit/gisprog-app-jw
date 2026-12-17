@@ -8,3 +8,4 @@ leafmap==0.64.0
 requests==2.34.2
 ipyleaflet==0.20.0
 shapely==2.2.0
+duckdb==1.5.6

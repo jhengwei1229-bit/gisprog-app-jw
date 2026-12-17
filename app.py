@@ -23,6 +23,7 @@ from ipyleaflet import FullScreenControl, GeoJSON, ScaleControl
 from shapely.geometry import Point
 
 import tdx
+import history
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
 ALL_TOWNS = "屏東縣（全縣）"
@@ -467,7 +468,7 @@ def _show_data_freshness(result: dict[str, Any]) -> None:
 
 
 @solara.component
-def Page():
+def _即時頁():
     refresh_count = use_定時檢查(60)
     static_response = solara.use_memo(_load_static_data_safe, dependencies=[])
     tdx_result = solara.use_memo(
@@ -764,6 +765,187 @@ def Page():
                 "頁面每 60 秒重新檢查全站共用快取；即時車況快取有效 10 分鐘，"
                 "因此檢查計時器不代表每 60 秒都會呼叫 TDX。地圖不載入底圖，只顯示鄉鎮界線與站點。"
         )
+
+
+def _台灣時間文字(value: Any) -> str:
+    """把歷史資料的時間欄位轉成台灣時間文字。"""
+    if value is None or pd.isna(value):
+        return "未提供"
+    timestamp = pd.to_datetime(value, errors="coerce", utc=True)
+    if pd.isna(timestamp):
+        return str(value)
+    return timestamp.tz_convert(TAIPEI_TZ).strftime("%Y-%m-%d %H:00")
+
+
+@solara.component
+def _歷史頁():
+    """顯示資料概況、鄉鎮逐小時快照與空車、滿站比例。"""
+    def _讀取概況() -> dict:
+        try:
+            return {"data": history.資料概況(), "error": None}
+        except Exception as error:
+            return {"data": None, "error": str(error)}
+
+    概況回傳 = solara.use_memo(_讀取概況, dependencies=[])
+
+    solara.Markdown(
+        "# 屏東縣 YouBike 歷史頁\n"
+        "歷史頁只讀取使用者放入本機的 Parquet，不呼叫 TDX API。"
+    )
+
+    if 概況回傳["error"]:
+        solara.Error(f"讀取歷史資料失敗：{概況回傳['error']}")
+        solara.Info(
+            "請將由 HW13 整理完成的 Parquet 放入 "
+            f"`{history.HISTORY_DIR}`（可放在子資料夾）。"
+        )
+        return
+    概況 = 概況回傳["data"]
+
+    鄉鎮清單 = solara.use_memo(
+        lambda: history.所有鄉鎮(),
+        dependencies=[],
+    )
+    鄉鎮選項 = ["屏東縣（全縣）"] + 鄉鎮清單
+    選鄉鎮, 設選鄉鎮 = solara.use_state(
+        鄉鎮選項[0] if 鄉鎮選項 else "屏東縣（全縣）"
+    )
+
+    solara.Markdown(
+        "**資料來源**：使用者匯入的 HW13 歷史 Parquet  \n"
+        f"**歷史檔案**：`{概況['檔案']}`  \n"
+        f"**資料時間範圍**：{_台灣時間文字(概況['時間起'])} 至 "
+        f"{_台灣時間文字(概況['時間迄'])}  \n"
+        f"**資料筆數**：{概況['列數']:,}；**站點數**：{概況['站點數']:,}"
+    )
+
+    solara.Select(
+        label="行政區",
+        values=鄉鎮選項,
+        value=選鄉鎮,
+        on_value=設選鄉鎮,
+    )
+
+    if 選鄉鎮 == "屏東縣（全縣）":
+        小時表 = solara.use_memo(
+            lambda: history.鄉鎮小時(None),
+            dependencies=[],
+        )
+    else:
+        小時表 = solara.use_memo(
+            lambda: history.鄉鎮小時(選鄉鎮),
+            dependencies=[選鄉鎮],
+        )
+
+    if 小時表.empty:
+        solara.Info("所選鄉鎮沒有可用歷史快照，請確認時間欄位、鄉鎮欄位與站點配對。")
+        return
+
+    顯示表 = 小時表.copy()
+    顯示表["小時文字"] = 顯示表["小時"].map(_台灣時間文字)
+    顯示表["空車比例百分比"] = 顯示表["空車比例"].map(
+        lambda value: "—" if pd.isna(value) else f"{value:.1%}"
+    )
+    顯示表["滿站比例百分比"] = 顯示表["滿站比例"].map(
+        lambda value: "—" if pd.isna(value) else f"{value:.1%}"
+    )
+
+    圖表表 = 顯示表.rename(
+        columns={
+            "小時文字": "小時",
+            "空車比例": "空車比例",
+            "滿站比例": "滿站比例",
+        }
+    ).copy()
+    圖表表["空車比例"] = pd.to_numeric(圖表表["空車比例"], errors="coerce") * 100
+    圖表表["滿站比例"] = pd.to_numeric(圖表表["滿站比例"], errors="coerce") * 100
+    圖表表 = 圖表表.melt(
+        id_vars=["小時"],
+        value_vars=["空車比例", "滿站比例"],
+        var_name="狀態",
+        value_name="百分比",
+    )
+
+    figure = px.line(
+        圖表表,
+        x="小時",
+        y="百分比",
+        color="狀態",
+        markers=True,
+        labels={"小時": "台灣時間", "百分比": "比例（%）", "狀態": "狀態"},
+    )
+    figure.update_layout(
+        height=420,
+        yaxis=dict(range=[0, 100]),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+        margin=dict(l=48, r=12, t=48, b=48),
+    )
+
+    小時選項 = 顯示表["小時文字"].tolist()
+    選小時, 設選小時 = solara.use_state(小時選項[-1])
+    if 選小時 not in 小時選項:
+        選小時 = 小時選項[-1]
+
+    solara.Select(
+        label="逐小時快照",
+        values=小時選項,
+        value=選小時,
+        on_value=設選小時,
+    )
+
+    with solara.Card("逐小時空車與滿站比例"):
+        solara.FigurePlotly(figure)
+
+    選時間列 = 顯示表.loc[顯示表["小時文字"] == 選小時]
+    if not 選時間列.empty:
+        對照列 = 選時間列.iloc[0]
+        with solara.ColumnsResponsive(12, small=4):
+            with solara.Card("快照筆數"):
+                solara.Markdown(f"## {int(對照列['快照筆數']):,}")
+            with solara.Card("空車比例"):
+                solara.Markdown(
+                    f"## {對照列['空車比例百分比']}"
+                    if pd.notna(對照列["空車比例"])
+                    else "## —"
+                )
+            with solara.Card("滿站比例"):
+                solara.Markdown(
+                    f"## {對照列['滿站比例百分比']}"
+                    if pd.notna(對照列["滿站比例"])
+                    else "## —"
+                )
+
+    資料表 = 顯示表[
+        [
+            "小時文字",
+            "快照筆數",
+            "站點數",
+            "營運站數",
+            "空車站數",
+            "滿站站數",
+            "空車比例百分比",
+            "滿站比例百分比",
+        ]
+    ].rename(columns={"小時文字": "台灣時間"})
+    with solara.Card("歷史逐小時資料表"):
+        solara.DataFrame(資料表, items_per_page=12, scrollable=True)
+
+
+@solara.component
+def Page():
+    """在即時頁與歷史頁之間切換。"""
+    頁面模式, 設頁面模式 = solara.use_state("即時監控")
+    solara.Title("屏東縣 YouBike 即時監控與歷史")
+    solara.Select(
+        label="頁面",
+        values=["即時監控", "歷史頁"],
+        value=頁面模式,
+        on_value=設頁面模式,
+    )
+    if 頁面模式 == "歷史頁":
+        _歷史頁()
+    else:
+        _即時頁()
 
 
 if __name__ == "__main__":
