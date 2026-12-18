@@ -1,306 +1,239 @@
 """DuckDB 歷史 YouBike 資料查詢。
 
-資料來源只讀取使用者提供的 HW10 快照與 HW13 鄉鎮對照表，
-不呼叫 TDX API，也不修改 data/ 裡的原始檔案。
+歷史資料只從指定目錄讀取，不呼叫 TDX API，也不修改 data/ 原始檔案。
 """
 
 from __future__ import annotations
 
-import gzip
-import json
 import os
 import re
 from pathlib import Path
-from typing import Iterable
 
 import duckdb
 import pandas as pd
 
 
+專案根目錄 = Path(__file__).resolve().parent
 HISTORY_DIR = Path(
-    os.getenv("YOUBIKE_HISTORY_DIR", str(Path(__file__).resolve().parent / "data" / "history"))
+    os.getenv("YOUBIKE_HISTORY_DIR", str(專案根目錄 / "data" / "history"))
 )
-RAW_HISTORY_DIR = Path(__file__).resolve().parent / "data" / "raw" / "tdx" / "availability"
-PROCESSED_HISTORY_DIR = Path(__file__).resolve().parent / "data" / "processed" / "app_history"
-SNAPSHOT_DIR = Path(__file__).resolve().parent / "data" / "snapshot"
-
-
-def _找歷史檔案() -> list[Path]:
-    """尋找 HW13 已整理出的歷史 Parquet 或查詢用資料。"""
-    files: list[Path] = []
-    project_root = Path(__file__).resolve().parent
-    for file in project_root.glob("*PingtungCounty*.parquet"):
-        if "站點" not in file.name:
-            continue
-        files.append(file)
-    for file in project_root.glob("站點鄉鎮*.parquet"):
-        files.append(file)
-    for folder in (HISTORY_DIR, PROCESSED_HISTORY_DIR):
-        if folder.exists():
-            files.extend(folder.rglob("*.parquet"))
-            files.extend(folder.rglob("*.csv"))
-    mapping_env = os.getenv("YOUBIKE_MAPPING_FILE")
-    if mapping_env:
-        files.append(Path(mapping_env).expanduser())
-    return sorted(set(files), key=lambda path: str(path))
-
-
-def _找對照表() -> Path:
-    """尋找包含 StationUID 與鄉鎮市區的 HW13 對照表。"""
-    mapping_env = os.getenv("YOUBIKE_MAPPING_FILE")
-    if mapping_env:
-        file = Path(mapping_env).expanduser()
-        if file.exists():
-            return file
-
-    for file in _找歷史檔案():
-        name = file.name.lower()
-        if "站點" in file.name and ("鄉鎮" in file.name or "town" in name):
-            return file
-        if "station" in name and ("town" in name or "鄉鎮" in name):
-            return file
-    raise FileNotFoundError(
-        "找不到 HW13 鄉鎮對照表。請提供名稱含「站點鄉鎮」或 "
-        "「StationUID、鄉鎮市區」欄位的 Parquet／CSV。"
-    )
+快照目錄 = Path(
+    os.getenv("YOUBIKE_HISTORY_AVAILABILITY_DIR", str(HISTORY_DIR / "availability"))
+)
+對照檔路徑 = os.getenv("YOUBIKE_MAPPING_FILE")
 
 
 def _找快照檔案() -> list[Path]:
-    """尋找 HW10 的多份 availability 快照，不含 station 清冊快照。"""
-    raw_history_env = os.getenv("YOUBIKE_RAW_HISTORY_DIR")
-    project_root = Path(__file__).resolve().parent
-    prioritized_folders = [
-        project_root,
-        project_root / "data" / "raw" / "tdx",
-        RAW_HISTORY_DIR,
-        HISTORY_DIR,
-        PROCESSED_HISTORY_DIR,
+    """只讀指定快照目錄中的 availability Parquet；不要混入其他批次。"""
+    if not 快照目錄.exists():
+        return []
+    files = sorted(快照目錄.glob("*.parquet"))
+    return [
+        file
+        for file in files
+        if "station" not in file.name.lower()
+        and "站點" not in file.name
     ]
-    if raw_history_env:
-        prioritized_folders.insert(0, Path(raw_history_env).expanduser())
-
-    def find_in(folders: list[Path]) -> list[Path]:
-        found: list[Path] = []
-        for folder in folders:
-            if not folder.exists():
-                continue
-            for pattern in ("*.json.gz", "*.json", "*.csv", "*.parquet"):
-                candidates = folder.glob(pattern) if folder == project_root else folder.rglob(pattern)
-                for file in candidates:
-                    name = file.name.lower()
-                    if "station" in name or "站點" in name:
-                        continue
-                    if (
-                        "availability" in name
-                        or "avail" in name
-                        or "快照" in name
-                        or re.search(r"PingtungCounty_20\d{6}", file.name)
-                    ):
-                        found.append(file)
-        return sorted(set(found), key=lambda path: str(path))
-
-    files = find_in(prioritized_folders)
-    if files:
-        return files
-    return find_in([SNAPSHOT_DIR])
 
 
-def _讀快照檔案(file: Path) -> pd.DataFrame:
-    """讀取單份 HW10 availability 快照並補上抓取時間欄位。"""
-    if file.suffix == ".csv":
-        table = pd.read_csv(
-            file,
-            dtype={"StationUID": str, "StationID": str},
-        )
-    elif file.suffix == ".parquet":
-        connection = duckdb.connect(database=":memory:")
-        try:
-            table = connection.execute(
-                "SELECT * FROM read_parquet(?)",
-                [str(file)],
-            ).df()
-        finally:
-            connection.close()
-        table["StationUID"] = table["StationUID"].astype(str)
-    else:
-        opener = gzip.open if file.name.endswith(".gz") else open
-        with opener(file, "rt", encoding="utf-8") as handle:
-            payload = json.load(handle)
-        if isinstance(payload, dict):
-            payload = payload.get("data") or payload.get("value") or payload
-        table = pd.DataFrame(payload)
+def _找對照表() -> Path:
+    """尋找 HW13 StationUID 到鄉鎮信息的對照表。"""
+    if 對照檔路徑:
+        file = Path(對照檔路徑).expanduser()
+        if file.exists():
+            return file
 
-    if "StationUID" not in table.columns:
-        raise ValueError(f"快照缺少 StationUID：{file}")
-
-    table = table.copy()
-    table["StationUID"] = table["StationUID"].astype(str).str.strip()
-    table = table.rename(
-        columns={
-            "可借車": "AvailableRentBikes",
-            "可還空位": "AvailableReturnBikes",
-            "狀態代碼": "ServiceStatus",
-        }
+    candidates = sorted(HISTORY_DIR.glob("*.parquet")) + sorted(HISTORY_DIR.glob("*.csv"))
+    for file in candidates:
+        name = file.name.lower()
+        if "station" in name and ("town" in name or "鄉鎮" in name):
+            return file
+        if "站點" in file.name and "鄉鎮" in file.name:
+            return file
+    raise FileNotFoundError(
+        "找不到 HW13 對照表。請把站點鄉鎮 Parquet 放在 "
+        f"{HISTORY_DIR}，或設定 YOUBIKE_MAPPING_FILE。"
     )
-
-    if "抓取時間" in table.columns:
-        capture_time = table["抓取時間"]
-    elif "captured_at" in table.columns:
-        capture_time = table["captured_at"]
-    elif "timestamp" in table.columns:
-        capture_time = table["timestamp"]
-    else:
-        match = re.search(
-            r"(20\d{2})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})?",
-            file.name,
-        )
-        if match:
-            year, month, day, hour, minute, second = match.groups()
-            capture_time = (
-                f"{year}-{month}-{day}T{hour}:{minute}:{second or '00'}+08:00"
-            )
-        elif "UpdateTime" in table.columns:
-            capture_time = table["UpdateTime"]
-        else:
-            raise ValueError(f"無法判讀快照抓取時間：{file}")
-
-    table["抓取時間"] = capture_time
-    table["_來源檔案"] = file.name
-    return table
 
 
 def _讀對照表(file: Path) -> pd.DataFrame:
-    """載入 HW13 StationUID → 鄉鎮對照表。"""
-    if file.suffix == ".csv":
-        table = pd.read_csv(file, dtype={"StationUID": str})
-    else:
-        connection = duckdb.connect(database=":memory:")
-        try:
-            table = connection.execute(
+    """讀取 StationUID 與鄉鎮欄位，並只保留唯一的一筆站點對照。"""
+    cursor = duckdb.connect(database=":memory:")
+    try:
+        if file.suffix.lower() == ".csv":
+            table = pd.read_csv(file, dtype={"StationUID": str})
+        else:
+            table = cursor.execute(
                 "SELECT * FROM read_parquet(?)",
                 [str(file)],
             ).df()
-        finally:
-            connection.close()
-        table["StationUID"] = table["StationUID"].astype(str)
+    finally:
+        cursor.close()
 
-    uid_column = "StationUID" if "StationUID" in table.columns else None
     town_column = None
     for candidate in ("鄉鎮市區", "TOWNNAME", "town", "Town"):
         if candidate in table.columns:
             town_column = candidate
             break
+    if "StationUID" not in table.columns or town_column is None:
+        raise ValueError("對照表必須有 StationUID 與鄉鎮市區欄位")
 
-    if uid_column is None or town_column is None:
-        raise ValueError(
-            f"對照表缺少 StationUID 或鄉鎮欄位：{file}"
-        )
-
-    return table[[uid_column, town_column]].rename(
-        columns={uid_column: "StationUID", town_column: "鄉鎮市區"}
-    ).drop_duplicates("StationUID")
+    result = table[["StationUID", town_column]].rename(
+        columns={town_column: "鄉鎮市區"}
+    ).copy()
+    result["StationUID"] = result["StationUID"].astype(str).str.strip()
+    result["鄉鎮市區"] = result["鄉鎮市區"].astype(str).str.strip()
+    return result.drop_duplicates("StationUID")
 
 
-def _連線與歷史表() -> tuple[duckdb.DuckDBPyConnection, pd.DataFrame]:
-    """建立 DuckDB 表，關閉外部存取後回傳已接上鄉鎮的歷史表。"""
-    snapshot_files = _找快照檔案()
-    if not snapshot_files:
-        raise FileNotFoundError(
-            "找不到 HW10 快照：請將 13 份 availability 快照放入 "
-            "data/raw/tdx/availability 或 data/history。"
-        )
+def _讀快照表(file: Path) -> pd.DataFrame:
+    """讀取一份快照，只補抓取時間，不重複讀同一檔案。"""
+    cursor = duckdb.connect(database=":memory:")
+    try:
+        table = cursor.execute(
+            "SELECT * FROM read_parquet(?)",
+            [str(file)],
+        ).df()
+    finally:
+        cursor.close()
 
-    snapshot_tables = [_讀快照檔案(file) for file in snapshot_files]
-    snapshot_table = pd.concat(snapshot_tables, ignore_index=True)
-    snapshot_table["StationUID"] = snapshot_table["StationUID"].astype(str).str.strip()
-    snapshot_table["抓取時間"] = pd.to_datetime(
-        snapshot_table["抓取時間"], errors="coerce", utc=True
+    if "StationUID" not in table.columns:
+        raise ValueError(f"快照缺少 StationUID：{file.name}")
+
+    table = table.copy()
+    table["StationUID"] = table["StationUID"].astype(str).str.strip()
+    table["_來源檔案"] = file.name
+
+    if "抓取時間" not in table.columns:
+        if "SnapshotTime" in table.columns:
+            table["抓取時間"] = table["SnapshotTime"]
+        elif "captured_at" in table.columns:
+            table["抓取時間"] = table["captured_at"]
+        elif "timestamp" in table.columns:
+            table["抓取時間"] = table["timestamp"]
+        else:
+            match = re.search(r"(20\d{2})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})", file.name)
+            if match:
+                year, month, day, hour, minute = match.groups()
+                table["抓取時間"] = f"{year}-{month}-{day}T{hour}:{minute}:00+08:00"
+            elif "UpdateTime" in table.columns:
+                table["抓取時間"] = table["UpdateTime"]
+            else:
+                raise ValueError(f"快照無法判讀抓取時間：{file.name}")
+
+    table["抓取時間"] = pd.to_datetime(
+        table["抓取時間"], errors="coerce", utc=True
     )
-    snapshot_table = snapshot_table[snapshot_table["抓取時間"].notna()].copy()
+    return table
 
-    mapping_file = _找對照表()
-    mapping_table = _讀對照表(mapping_file)
-    mapping_table["StationUID"] = mapping_table["StationUID"].astype(str).str.strip()
 
-    connection = duckdb.connect(database=":memory:")
-    connection.register("hw10快照", snapshot_table)
-    connection.register("hw13對照", mapping_table)
-    connection.execute(
-        """
-        CREATE TEMP TABLE 歷史聯表 AS
-        SELECT s.*, m.鄉鎮市區
-        FROM hw10快照 AS s
-        INNER JOIN hw13對照 AS m
-          ON s.StationUID = m.StationUID
-        """
-    )
-    connection.execute("SET enable_external_access=false")
+_連線: duckdb.DuckDBPyConnection | None = None
+_建表錯誤: str | None = None
+_快照檔案清單: list[Path] = []
+_對照檔案: Path | None = None
+_歷史聯表: pd.DataFrame | None = None
 
-    joined = connection.execute(
-        "SELECT * FROM 歷史聯表"
-    ).df()
-    return connection, joined
+
+def _建立歷史表() -> None:
+    """伺服器啟動時建立一次歷史聯表，後續查詢重用記憶體表。"""
+    global _連線, _建表錯誤, _快照檔案清單, _對照檔案, _歷史聯表
+    if _連線 is not None or _建表錯誤 is not None:
+        return
+
+    try:
+        _快照檔案清單 = _找快照檔案()
+        if not _快照檔案清單:
+            raise FileNotFoundError(
+                "找不到歷史快照。請把 HW10 快照放入 "
+                f"{快照目錄}；本程式只讀此目錄，不會混入別批快照。"
+            )
+
+        _對照檔案 = _找對照表()
+        mapping_table = _讀對照表(_對照檔案)
+        snapshot_tables = [_讀快照表(file) for file in _快照檔案清單]
+        snapshot_table = pd.concat(snapshot_tables, ignore_index=True)
+        snapshot_table = snapshot_table[
+            snapshot_table["抓取時間"].notna()
+        ].copy()
+
+        _連線 = duckdb.connect(database=":memory:")
+        _連線.register("hw10快照", snapshot_table)
+        _連線.register("hw13對照", mapping_table)
+        _連線.execute(
+            """
+            CREATE TABLE 歷史聯表 AS
+            SELECT s.*, m.鄉鎮市區
+            FROM hw10快照 AS s
+            INNER JOIN hw13對照 AS m
+              ON s.StationUID = m.StationUID
+            """
+        )
+        _連線.execute("SET TimeZone='Asia/Taipei'")
+        _連線.execute("SET enable_external_access=false")
+        _歷史聯表 = _連線.execute(
+            "SELECT * FROM 歷史聯表"
+        ).df()
+    except Exception as error:
+        _建表錯誤 = str(error)
+
+
+_建立歷史表()
 
 
 def 資料概況() -> dict:
-    """回傳資料檔案、站點數、列數與台灣時間範圍。"""
-    connection, table = _連線與歷史表()
-    try:
-        snapshot_count = int(
-            connection.execute(
-                "SELECT COUNT(DISTINCT 抓取時間) FROM 歷史聯表"
-            ).fetchone()[0]
-        )
-        mapping_file = _找對照表()
-        snapshot_files = _找快照檔案()
-    finally:
-        connection.close()
+    """回傳實際快照起訖時間、快照數與站點數。"""
+    _建立歷史表()
+    if _建表錯誤:
+        raise FileNotFoundError(_建表錯誤)
 
-    time_values = pd.to_datetime(table["抓取時間"], errors="coerce", utc=True)
-    valid = time_values.dropna()
-    start = valid.min().tz_convert("Asia/Taipei") if not valid.empty else None
-    end = valid.max().tz_convert("Asia/Taipei") if not valid.empty else None
+    cursor = _連線.cursor()
+    try:
+        result = cursor.execute(
+            """
+            SELECT
+                COUNT(DISTINCT 抓取時間) AS 快照數,
+                COUNT(DISTINCT StationUID) AS 站點數,
+                COUNT(*) AS 列數,
+                MIN(抓取時間) AS 時間起,
+                MAX(抓取時間) AS 時間迄
+            FROM 歷史聯表
+            """
+        ).fetchone()
+    finally:
+        cursor.close()
 
     return {
-        "檔案": str(mapping_file),
-        "快照檔案數": len(snapshot_files),
-        "快照數": snapshot_count,
-        "列數": int(len(table)),
-        "欄位": table.columns.tolist(),
-        "站點數": int(table["StationUID"].nunique()),
-        "時間起": start,
-        "時間迄": end,
+        "檔案": str(_對照檔案),
+        "快照檔案數": len(_快照檔案清單),
+        "快照數": int(result[0]),
+        "站點數": int(result[1]),
+        "列數": int(result[2]),
+        "時間起": pd.Timestamp(result[3]).tz_convert("Asia/Taipei"),
+        "時間迄": pd.Timestamp(result[4]).tz_convert("Asia/Taipei"),
     }
-
-
-def _找欄位(columns: Iterable[str], candidates: Iterable[str]) -> str | None:
-    column_set = set(columns)
-    for candidate in candidates:
-        if candidate in column_set:
-            return candidate
-    return None
 
 
 def 鄉鎮小時(
     鄉鎮: str | None = None,
     小時: str | None = None,
 ) -> pd.DataFrame:
-    """使用 DuckDB ? 綁定鄉鎮與小時，依不同抓取時間計算快照數。"""
-    connection, _ = _連線與歷史表()
-    try:
-        connection.execute(
-            "SET TimeZone='Asia/Taipei'"
-        )
-        where_sql = "WHERE 1=1"
-        parameters: list[object] = []
-        if 鄉鎮:
-            where_sql += " AND 鄉鎮市區 = ?"
-            parameters.append(鄉鎮)
-        if 小時:
-            where_sql += " AND date_trunc('hour', 抓取時間) = CAST(? AS TIMESTAMP)"
-            parameters.append(小時)
+    """依台灣時間逐小時彙整；鄉鎮與小時都使用 ? 綁定。"""
+    _建立歷史表()
+    if _建表錯誤:
+        raise FileNotFoundError(_建表錯誤)
 
-        result = connection.execute(
+    where_sql = "WHERE 1=1"
+    parameters: list[object] = []
+    if 鄉鎮:
+        where_sql += " AND 鄉鎮市區 = ?"
+        parameters.append(鄉鎮)
+    if 小時:
+        where_sql += " AND date_trunc('hour', 抓取時間) = CAST(? AS TIMESTAMP)"
+        parameters.append(小時)
+
+    cursor = _連線.cursor()
+    try:
+        result = cursor.execute(
             f"""
             SELECT
                 date_trunc('hour', 抓取時間) AS 小時,
@@ -308,15 +241,16 @@ def 鄉鎮小時(
                 COUNT(DISTINCT StationUID) AS 站點數,
                 COUNT(*) FILTER (
                     WHERE CAST(ServiceStatus AS INTEGER) = 1
-                ) AS 營運站數,
+                ) AS 營運站次,
                 COUNT(*) FILTER (
                     WHERE CAST(ServiceStatus AS INTEGER) = 1
-                      AND COALESCE(CAST(AvailableRentBikes AS INTEGER), 0) = 0
-                ) AS 空車站數,
+                      AND AvailableRentBikes IS NOT NULL
+                ) AS 可計算站次,
                 COUNT(*) FILTER (
                     WHERE CAST(ServiceStatus AS INTEGER) = 1
-                      AND COALESCE(CAST(AvailableReturnBikes AS INTEGER), 1) = 0
-                ) AS 滿站站數
+                      AND AvailableRentBikes IS NOT NULL
+                      AND CAST(AvailableRentBikes AS INTEGER) = 0
+                ) AS 空車站次
             FROM 歷史聯表
             {where_sql}
             GROUP BY 1
@@ -325,34 +259,72 @@ def 鄉鎮小時(
             parameters,
         ).df()
     finally:
-        connection.close()
+        cursor.close()
 
     if result.empty:
-        return pd.DataFrame(
-            columns=[
-                "小時",
-                "快照數",
-                "站點數",
-                "營運站數",
-                "空車站數",
-                "滿站站數",
-                "空車比例",
-                "滿站比例",
-            ]
-        )
+        return pd.DataFrame(columns=[
+            "小時", "快照數", "站點數", "營運站次",
+            "可計算站次", "空車站次", "空車比例",
+        ])
 
-    result["空車比例"] = result["空車站數"] / result["營運站數"]
-    result["滿站比例"] = result["滿站站數"] / result["營運站數"]
-    result["空車比例"] = result["空車比例"].fillna(0)
-    result["滿站比例"] = result["滿站比例"].fillna(0)
+    result["空車比例"] = result["空車站次"] / result["可計算站次"]
+    result["空車比例"] = result["空車比例"].where(result["可計算站次"] > 0)
+    return result
+
+
+def 指定小時各鄉鎮(小時: str) -> pd.DataFrame:
+    """選一個小時，使用參數綁定比較各鄉鎮的空車站次與比例。"""
+    _建立歷史表()
+    if _建表錯誤:
+        raise FileNotFoundError(_建表錯誤)
+
+    cursor = _連線.cursor()
+    try:
+        result = cursor.execute(
+            """
+            SELECT
+                鄉鎮市區,
+                COUNT(DISTINCT 抓取時間) AS 快照數,
+                COUNT(*) FILTER (
+                    WHERE CAST(ServiceStatus AS INTEGER) = 1
+                      AND AvailableRentBikes IS NOT NULL
+                      AND CAST(AvailableRentBikes AS INTEGER) = 0
+                ) AS 空車站次,
+                COUNT(*) FILTER (
+                    WHERE CAST(ServiceStatus AS INTEGER) = 1
+                      AND AvailableRentBikes IS NOT NULL
+                ) AS 可計算站次
+            FROM 歷史聯表
+            WHERE date_trunc('hour', 抓取時間) = CAST(? AS TIMESTAMP)
+            GROUP BY 鄉鎮市區
+            ORDER BY 鄉鎮市區
+            """,
+            [小時],
+        ).df()
+    finally:
+        cursor.close()
+
+    if result.empty:
+        return pd.DataFrame(columns=[
+            "鄉鎮市區", "快照數", "空車站次", "可計算站次", "空車比例",
+        ])
+
+    result["空車比例"] = result["空車站次"] / result["可計算站次"]
+    result["空車比例"] = result["空車比例"].where(result["可計算站次"] > 0)
     return result
 
 
 def 所有鄉鎮() -> list[str]:
-    """回傳對照表中可選的鄉鎮市區清單。"""
-    connection, table = _連線與歷史表()
+    """回傳對照表中的可選鄉鎮。"""
+    _建立歷史表()
+    if _建表錯誤:
+        raise FileNotFoundError(_建表錯誤)
+    cursor = _連線.cursor()
     try:
-        towns = table["鄉鎮市區"].dropna().astype(str).str.strip()
+        rows = cursor.execute(
+            "SELECT DISTINCT 鄉鎮市區 FROM 歷史聯表 "
+            "WHERE 鄉鎮市區 IS NOT NULL ORDER BY 鄉鎮市區"
+        ).fetchall()
     finally:
-        connection.close()
-    return sorted(towns[towns != ""].unique().tolist())
+        cursor.close()
+    return [str(row[0]) for row in rows if str(row[0]).strip()]
