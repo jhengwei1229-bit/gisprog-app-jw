@@ -18,6 +18,7 @@ import geopandas as gpd
 import leafmap.leafmap as leafmap
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import solara
 from ipyleaflet import FullScreenControl, GeoJSON, ScaleControl
 from shapely.geometry import Point
@@ -857,20 +858,34 @@ def _歷史頁():
             lambda value: "—" if pd.isna(value) else f"{value:.1%}"
         )
 
-        圖表表 = 顯示表.rename(columns={"小時文字": "小時"}).copy()
+        圖表表 = 顯示表.drop(columns=["小時"], errors="ignore").rename(
+            columns={"小時文字": "小時"}
+        ).copy()
         圖表表["空車比例"] = pd.to_numeric(
             圖表表["空車比例"], errors="coerce"
         ) * 100
-        figure = px.line(
-            圖表表,
-            x="小時",
-            y="空車比例",
-            markers=True,
-            labels={"小時": "台灣時間", "空車比例": "空車比例（%）"},
+        圖表時間 = 圖表表["小時"].astype(str).tolist()
+        圖表比例 = [
+            None if pd.isna(value) else float(value)
+            for value in 圖表表["空車比例"].tolist()
+        ]
+        figure = go.Figure()
+        figure.add_trace(
+            go.Scatter(
+                x=圖表時間,
+                y=圖表比例,
+                mode="lines+markers",
+                name="空車比例",
+                line={"color": "#D55E00"},
+                marker={"color": "#D55E00", "size": 8},
+            )
         )
         figure.update_layout(
             height=420,
             yaxis=dict(range=[0, 100]),
+            xaxis=dict(title="台灣時間"),
+            yaxis_title="空車比例（%）",
+            showlegend=False,
             margin=dict(l=48, r=12, t=48, b=48),
         )
         with solara.Card("逐小時空車比例"):
