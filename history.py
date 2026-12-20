@@ -104,10 +104,11 @@ def _讀快照表(file: Path) -> pd.DataFrame:
     table["StationUID"] = table["StationUID"].astype(str).str.strip()
     table["_來源檔案"] = file.name
 
-    if "抓取時間" not in table.columns:
-        if "SnapshotTime" in table.columns:
-            table["抓取時間"] = table["SnapshotTime"]
-        elif "captured_at" in table.columns:
+    if "UpdateTime" in table.columns:
+        # HW13 Notebook 的逐小時統計以 TDX UpdateTime 分組。
+        table["抓取時間"] = table["UpdateTime"]
+    elif "抓取時間" not in table.columns:
+        if "captured_at" in table.columns:
             table["抓取時間"] = table["captured_at"]
         elif "timestamp" in table.columns:
             table["抓取時間"] = table["timestamp"]
