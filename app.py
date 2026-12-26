@@ -55,7 +55,7 @@ export default {
                 if (payload.action === "save") {
                     this.保存資料(payload.data);
                 } else if (payload.action === "clear") {
-                    window.localStorage.removeItem(payload.key);
+                    window.localStorage.removeItem(this.payload.key);
                     this.stored_json = JSON.stringify({"places": [], "snapshots": []});
                 }
             }
@@ -64,7 +64,7 @@ export default {
     methods: {
         讀取資料() {
             try {
-                const value = window.localStorage.getItem(payload.key);
+                const value = window.localStorage.getItem(this.payload.key);
                 this.stored_json = value || JSON.stringify({"places": [], "snapshots": []});
             } catch (error) {
                 this.error = "瀏覽器儲存讀取失敗：" + error.message;
@@ -72,7 +72,7 @@ export default {
         },
         保存資料(data) {
             try {
-                window.localStorage.setItem(payload.key, JSON.stringify(data));
+                window.localStorage.setItem(this.payload.key, JSON.stringify(data));
                 this.stored_json = JSON.stringify(data);
                 this.error = "";
             } catch (error) {
@@ -88,18 +88,40 @@ export default {
     error = traitlets.Unicode("").tag(sync=True)
 
 
+def _解析瀏覽器儲存(text: str) -> dict[str, list]:
+    """解析瀏覽器 JSON；格式錯誤或欄位缺漏時一律回傳空地點與空快照。"""
+    if not text:
+        return {"places": [], "snapshots": []}
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return {"places": [], "snapshots": []}
+    if not isinstance(data, dict):
+        return {"places": [], "snapshots": []}
+    places = data.get("places")
+    snapshots = data.get("snapshots")
+    return {
+        "places": places if isinstance(places, list) else [],
+        "snapshots": snapshots if isinstance(snapshots, list) else [],
+    }
+
+
 @solara.component
-def _瀏覽器儲存(payload: dict, set_saved_data: Any):
+def _瀏覽器儲存(payload: dict, set_saved_data: Any, set_storage_error: Any = None):
     """把瀏覽器儲存結果同步回 Python 狀態。"""
     widget = solara.use_memo(lambda: _瀏覽器儲存Widget(), dependencies=[])
+    stored_json = solara.use_trait_observe(widget, "stored_json")
+    storage_error = solara.use_trait_observe(widget, "error")
 
-    def saved_changed(change: dict) -> None:
-        try:
-            set_saved_data(json.loads(change["new"] or "{}"))
-        except json.JSONDecodeError:
-            set_saved_data({"places": [], "snapshots": []})
+    def sync_saved_data() -> None:
+        set_saved_data(_解析瀏覽器儲存(stored_json))
 
-    solara.use_trait_observe(widget, "stored_json", saved_changed)
+    def sync_storage_error() -> None:
+        if set_storage_error is not None:
+            set_storage_error(storage_error)
+
+    solara.use_effect(sync_saved_data, [stored_json])
+    solara.use_effect(sync_storage_error, [storage_error])
     solara.use_effect(lambda: setattr(widget, "payload", payload), [payload])
     solara.display(widget)
 
@@ -796,7 +818,7 @@ def _專題搜尋頁(
             f"**資料來源**：運輸資料流通服務平臺（TDX）屏東縣 YouBike 站點與即時車位  \n"
             f"{source_title}"
         )
-        _瀏覽器儲存(storage_payload, merge_saved_data)
+        _瀏覽器儲存(storage_payload, merge_saved_data, set_storage_error)
         if storage_error:
             solara.Warning(storage_error)
 
