@@ -1,7 +1,7 @@
 """TDX 資料層：token 快取、全站共用的 TTL 快取、開發模式讀快照、API 失敗時保留上一次成功的資料。
 
 這個模組在伺服器上只載入一次，所有使用者共用同一份快取：
-不管有幾個人同時開著 App，同一個縣市的即時資料 10 分鐘內只會呼叫 TDX 一次。
+不管有幾個人同時開著 App，同一個縣市的即時資料 5 分鐘內只會呼叫 TDX 一次。
 
 環境變數：
 - TDX_MODE：設為 live 才會呼叫 TDX；沒設（或設成其他值）就是開發模式，讀 data/snapshot/ 的快照。
@@ -26,7 +26,7 @@ API_BASE = "https://tdx.transportdata.tw/api/basic/v2/Bike"
 快照資料夾 = Path(__file__).parent / "data" / "snapshot"
 
 即時模式 = os.environ.get("TDX_MODE", "").strip().lower() == "live"
-快取分鐘 = 10  # 即時資料 10 分鐘內抓過就不再呼叫（TDX 每 1 分鐘更新一次，10 分鐘是額度與即時性的取捨）
+快取分鐘 = 5  # 即時資料 5 分鐘內抓過就不再呼叫（TDX 每 1 分鐘更新一次，5 分鐘是額度與即時性的取捨）
 站點快取小時 = 24  # 站點位置很少變動，一天抓一次就好
 失敗後等幾分鐘 = 2  # 呼叫失敗後先等 2 分鐘再試，避免每個使用者都去重試、碰到每分鐘 5 次的上限
 
@@ -215,4 +215,21 @@ def 取得即時資料(縣市):
         "錯誤": 錯誤,
         "沒有座標": 沒有座標,
         "呼叫次數": len(呼叫紀錄),
+    }
+
+
+def 取得隨附快照資料(縣市):
+    """只讀 repo 隨附快照，不呼叫 TDX，也不更新任何即時快取。"""
+    站點 = _整理站點(_讀快照("Station", 縣市))
+    即時 = _整理即時(_讀快照("Availability", 縣市))
+    表 = 即時.merge(站點, on="StationUID", how="left", indicator=True)
+    沒有座標 = int((表["_merge"] == "left_only").sum())
+    表 = 表[表["_merge"] == "both"].drop(columns="_merge").reset_index(drop=True)
+    表["狀態"] = 判斷狀態(表)
+    return {
+        "表": 表,
+        "資料時間": 即時["UpdateTime"].max(),
+        "抓取時間": None,
+        "錯誤": None,
+        "沒有座標": 沒有座標,
     }

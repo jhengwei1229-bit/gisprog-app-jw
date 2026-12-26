@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,9 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import solara
-from ipyleaflet import FullScreenControl, GeoJSON, ScaleControl
+import ipyvue
+import traitlets
+from ipyleaflet import Circle, FullScreenControl, GeoJSON, Marker, ScaleControl
 from shapely.geometry import Point
 
 import tdx
@@ -30,6 +32,94 @@ TAIPEI_TZ = timezone(timedelta(hours=8))
 ALL_TOWNS = "屏東縣（全縣）"
 COUNTY_CODE = "PingtungCounty"
 MAP_STATION_LAYER = "YouBike 站點（點擊查看）"
+地點類型選項 = ["住家", "學校", "捷運站", "公車站", "補習班", "其他"]
+搜尋半徑選項 = [100, 250, 500, 750, 1000]
+瀏覽器儲存鍵 = "pingtung-youbike-project-v1"
+
+
+class _瀏覽器儲存Widget(ipyvue.VueTemplate):
+    """使用目前網址的瀏覽器 localStorage，保存地點與使用者快照。"""
+    template = """
+<template>
+    <div style="display:none"></div>
+</template>
+<script>
+export default {
+    mounted() {
+        this.讀取資料();
+    },
+    watch: {
+        payload: {
+            deep: true,
+            handler(payload) {
+                if (payload.action === "save") {
+                    this.保存資料(payload.data);
+                } else if (payload.action === "clear") {
+                    window.localStorage.removeItem(payload.key);
+                    this.stored_json = JSON.stringify({"places": [], "snapshots": []});
+                }
+            }
+        }
+    },
+    methods: {
+        讀取資料() {
+            try {
+                const value = window.localStorage.getItem(payload.key);
+                this.stored_json = value || JSON.stringify({"places": [], "snapshots": []});
+            } catch (error) {
+                this.error = "瀏覽器儲存讀取失敗：" + error.message;
+            }
+        },
+        保存資料(data) {
+            try {
+                window.localStorage.setItem(payload.key, JSON.stringify(data));
+                this.stored_json = JSON.stringify(data);
+                this.error = "";
+            } catch (error) {
+                this.error = "瀏覽器儲存空間不足或無法寫入：" + error.message;
+            }
+        }
+    }
+}
+</script>
+"""
+    payload = traitlets.Dict(default_value={"action": "load", "key": 瀏覽器儲存鍵}).tag(sync=True)
+    stored_json = traitlets.Unicode("").tag(sync=True)
+    error = traitlets.Unicode("").tag(sync=True)
+
+
+@solara.component
+def _瀏覽器儲存(payload: dict, set_saved_data: Any):
+    """把瀏覽器儲存結果同步回 Python 狀態。"""
+    widget = solara.use_memo(lambda: _瀏覽器儲存Widget(), dependencies=[])
+
+    def saved_changed(change: dict) -> None:
+        try:
+            set_saved_data(json.loads(change["new"] or "{}"))
+        except json.JSONDecodeError:
+            set_saved_data({"places": [], "snapshots": []})
+
+    solara.use_trait_observe(widget, "stored_json", saved_changed)
+    solara.use_effect(lambda: setattr(widget, "payload", payload), [payload])
+    solara.display(widget)
+
+
+def _計算直線距離公尺(origin_lat: float, origin_lon: float, target_lat: float, target_lon: float) -> float:
+    """使用 Haversine 球面距離計算兩點的直線距離，單位為公尺。"""
+    from math import asin, cos, radians, sin, sqrt
+
+    lat1 = radians(origin_lat)
+    lat2 = radians(target_lat)
+    delta_lat = radians(target_lat - origin_lat)
+    delta_lon = radians(target_lon - origin_lon)
+    value = sin(delta_lat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(delta_lon / 2) ** 2
+    return 6371000 * 2 * asin(sqrt(value))
+
+
+def _點是否在屏東縣(lat: float, lon: float, towns: gpd.GeoDataFrame) -> bool:
+    """以現有屏東縣鄉鎮界線判斷地圖點是否在縣界內。"""
+    point = Point(lon, lat)
+    return bool(towns.geometry.covers(point).any())
 
 
 def _project_root() -> Path:
@@ -384,6 +474,136 @@ def _build_map_safe(
         return {"map": None, "error": str(error)}
 
 
+def _build_topic_map(
+    stations: pd.DataFrame,
+    towns: gpd.GeoDataFrame,
+    origin: dict[str, Any] | None,
+    destination: dict[str, Any] | None,
+    radius: int,
+    set_map_click: Any,
+) -> leafmap.Map:
+    """建立專題地圖：縣界、站點、出發地、目的地及直線搜尋範圍。"""
+    min_lon, min_lat, max_lon, max_lat = towns.total_bounds
+    center = ((min_lat + max_lat) / 2, (min_lon + max_lon) / 2)
+    map_widget = leafmap.Map(center=center, zoom=9, scroll_wheel_zoom=True, tap=True)
+    map_widget.remove_layer(map_widget.layers[0])
+    map_widget.layout.width = "100%"
+    map_widget.layout.height = "520px"
+
+    boundary_data = json.loads(towns.to_json())
+
+    def boundary_style(feature: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "color": "#0f766e",
+            "weight": 1,
+            "fillColor": "#14b8a6",
+            "fillOpacity": 0.05,
+        }
+
+    map_widget.add_layer(
+        GeoJSON(
+            data=boundary_data,
+            name="屏東縣鄉鎮市區界線",
+            style_callback=boundary_style,
+        )
+    )
+    map_widget.add_layer(
+        GeoJSON(
+            data=_map_feature_collection(stations),
+            name=MAP_STATION_LAYER,
+            point_style={"radius": 7},
+            style_callback=lambda feature: {
+                "radius": 6,
+                "color": "#263238",
+                "weight": 1,
+                "fillColor": "#1976d2",
+                "fillOpacity": 0.85,
+            },
+        )
+    )
+
+    if origin:
+        lat = float(origin["lat"])
+        lon = float(origin["lon"])
+        map_widget.add_layer(
+            Circle(
+                location=(lat, lon),
+                radius=radius,
+                color="#D55E00",
+                fill_color="#D55E00",
+                fill_opacity=0.10,
+                weight=3,
+                name="出發地搜尋範圍",
+            )
+        )
+        map_widget.add_layer(
+            Marker(location=(lat, lon), title=f"出發地：{origin['name']}", draggable=False)
+        )
+
+    if destination:
+        lat = float(destination["lat"])
+        lon = float(destination["lon"])
+        map_widget.add_layer(
+            Circle(
+                location=(lat, lon),
+                radius=radius,
+                color="#0072B2",
+                fill_color="#0072B2",
+                fill_opacity=0.10,
+                weight=3,
+                name="目的地搜尋範圍",
+            )
+        )
+        map_widget.add_layer(
+            Marker(location=(lat, lon), title=f"目的地：{destination['name']}", draggable=False)
+        )
+
+    def handle_map_interaction(**content: Any) -> None:
+        lat = content.get("lat")
+        lon = content.get("lon")
+        if lat is None:
+            lat = content.get("latitude")
+        if lon is None:
+            lon = content.get("lng", content.get("longitude"))
+        coordinates = content.get("coordinates")
+        if (lat is None or lon is None) and isinstance(coordinates, (list, tuple)):
+            if len(coordinates) >= 2:
+                lon = lon if lon is not None else coordinates[0]
+                lat = lat if lat is not None else coordinates[1]
+        if lat is not None and lon is not None:
+            set_map_click({"lat": float(lat), "lon": float(lon)})
+
+    map_widget.on_interaction(handle_map_interaction)
+    map_widget.add_control(ScaleControl(position="bottomleft"))
+    map_widget.add_control(FullScreenControl(position="topleft"))
+    map_widget.add_layer_control()
+    return map_widget
+
+
+def _搜尋附近站點(
+    stations: pd.DataFrame,
+    location: dict[str, Any],
+    radius: int,
+) -> pd.DataFrame:
+    """依 Haversine 距離篩選站點並由近到遠排序。"""
+    result = stations.copy()
+    result["直線距離公尺"] = result.apply(
+        lambda row: _計算直線距離公尺(
+            float(location["lat"]),
+            float(location["lon"]),
+            float(row["StationPosition.PositionLat"]),
+            float(row["StationPosition.PositionLon"]),
+        )
+        if pd.notna(row["StationPosition.PositionLat"])
+        and pd.notna(row["StationPosition.PositionLon"])
+        else None,
+        axis=1,
+    )
+    result = result[result["直線距離公尺"].notna()].copy()
+    result = result[result["直線距離公尺"] <= radius].copy()
+    return result.sort_values("直線距離公尺", ascending=True, na_position="last").reset_index(drop=True)
+
+
 def _availability_text(value: Any) -> str:
     if value is None or pd.isna(value):
         return "—"
@@ -438,6 +658,427 @@ def use_定時檢查(seconds: int) -> int:
 
     solara.use_thread(update_page, dependencies=[])
     return refresh_count
+
+
+def _站點記錄可序列化(stations: pd.DataFrame) -> list[dict[str, Any]]:
+    """把站點表轉成瀏覽器快照可保存的純資料。"""
+    records = []
+    for _, row in stations.iterrows():
+        record = {}
+        for column, value in row.items():
+            if pd.isna(value):
+                record[column] = None
+            elif hasattr(value, "item"):
+                record[column] = value.item()
+            elif hasattr(value, "isoformat"):
+                record[column] = value.isoformat()
+            else:
+                record[column] = str(value)
+        records.append(record)
+    return records
+
+
+def _顯示搜尋結果(title: str, table: pd.DataFrame, is_origin: bool) -> None:
+    """顯示單一地點的直線距離站點結果。"""
+    with solara.Card(title):
+        solara.Markdown("依距離由近到遠排列")
+        if table.empty:
+            solara.Warning("此範圍內沒有 YouBike 站；請調大半徑後重新搜尋。")
+            return
+        rows = table.copy()
+        rows["距離"] = rows["直線距離公尺"].map(
+            lambda value: f"{int(round(float(value))):,} 公尺"
+        )
+        rows["站名"] = rows["StationName.Zh_tw"]
+        rows["可借車數"] = pd.to_numeric(rows["AvailableRentBikes"], errors="coerce")
+        rows["可還車位"] = pd.to_numeric(rows["AvailableReturnBikes"], errors="coerce")
+        rows["資料更新時間"] = rows["UpdateTime"].map(_display_time) if "UpdateTime" in rows else "未提供"
+
+        for _, row in rows.iterrows():
+            with solara.Card(str(row["站名"])):
+                solara.Markdown(
+                    f"- 距離：{row['距離']}（直線距離）\n"
+                    f"- 可借車數：**{_availability_text(row['可借車數']) if is_origin else _availability_text(row['可借車數'])}**\n"
+                    f"- 可還車位："
+                    f"{'**' + _availability_text(row['可還車位']) + '**' if not is_origin else _availability_text(row['可還車位'])}\n"
+                    f"- 資料更新時間：{row['資料更新時間']}"
+                )
+
+
+@solara.component
+def _專題搜尋頁(
+    stations: pd.DataFrame,
+    towns: gpd.GeoDataFrame,
+    allow_save: bool,
+    source_title: str,
+    tdx_data_time: Any = None,
+    tdx_error: str | None = None,
+):
+    """處理地點管理、半徑搜尋、地圖與即時／瀏覽器快照結果。"""
+    saved_data, set_saved_data = solara.use_state({"places": [], "snapshots": []})
+    places, set_places = solara.use_state(saved_data["places"])
+    snapshots, set_snapshots = solara.use_state(saved_data["snapshots"])
+    pending_click, set_pending_click = solara.use_state(None)
+    pending_name, set_pending_name = solara.use_state("")
+    pending_type, set_pending_type = solara.use_state("住家")
+    origin_id, set_origin_id = solara.use_state("")
+    destination_id, set_destination_id = solara.use_state("")
+    radius, set_radius = solara.use_state(500)
+    storage_error, set_storage_error = solara.use_state("")
+    storage_payload, set_storage_payload = solara.use_state(
+        {"action": "load", "key": 瀏覽器儲存鍵}
+    )
+
+    def merge_saved_data(data: dict[str, Any]) -> None:
+        set_saved_data(data)
+        set_places(data.get("places", []))
+        set_snapshots(data.get("snapshots", []))
+
+    def save_all(next_places: list[dict[str, Any]], next_snapshots: list[dict[str, Any]]) -> None:
+        data = {"places": next_places, "snapshots": next_snapshots}
+        set_saved_data(data)
+        set_storage_payload(
+            {"action": "save", "key": 瀏覽器儲存鍵, "data": data}
+        )
+
+    def add_place() -> None:
+        if not pending_click:
+            return
+        if not pending_name.strip():
+            return
+        if not _點是否在屏東縣(pending_click["lat"], pending_click["lon"], towns):
+            return
+        place = {
+            "id": f"{pending_click['lat']:.6f},{pending_click['lon']:.6f},{len(places)}",
+            "name": pending_name.strip(),
+            "type": pending_type,
+            "lat": pending_click["lat"],
+            "lon": pending_click["lon"],
+        }
+        next_places = places + [place]
+        set_places(next_places)
+        save_all(next_places, snapshots)
+        set_pending_name("")
+        set_pending_click(None)
+
+    def rename_place(place_id: str, name: str) -> None:
+        next_places = [
+            {**place, "name": name} if place["id"] == place_id else place
+            for place in places
+        ]
+        set_places(next_places)
+        save_all(next_places, snapshots)
+
+    def delete_place(place_id: str) -> None:
+        next_places = [place for place in places if place["id"] != place_id]
+        set_places(next_places)
+        if origin_id == place_id:
+            set_origin_id("")
+        if destination_id == place_id:
+            set_destination_id("")
+        save_all(next_places, snapshots)
+
+    place_options = [place["name"] for place in places]
+    origin = next((place for place in places if place["id"] == origin_id), None)
+    destination = next((place for place in places if place["id"] == destination_id), None)
+    is_outside = bool(
+        pending_click
+        and not _點是否在屏東縣(pending_click["lat"], pending_click["lon"], towns)
+    )
+
+    solara.Title("屏東縣 YouBike 出發與目的地查詢")
+    with solara.Column(gap="12px", classes=["mobile-app"]):
+        solara.Markdown(
+            "# 屏東縣 YouBike 出發與目的地查詢\n"
+            "地圖點選可新增地點；搜尋範圍是直線距離，不代表導航路線。"
+        )
+        solara.Markdown(
+            f"**資料來源**：運輸資料流通服務平臺（TDX）屏東縣 YouBike 站點與即時車位  \n"
+            f"{source_title}"
+        )
+        _瀏覽器儲存(storage_payload, merge_saved_data)
+        if storage_error:
+            solara.Warning(storage_error)
+
+        with solara.ColumnsResponsive(12, medium=6):
+            solara.Markdown(
+                "### 新增地點\n"
+                "請先在地圖點選位置，再輸入名稱與類型。只支援屏東縣。"
+            )
+            if pending_click:
+                solara.Info(
+                    f"已選位置：緯度 {pending_click['lat']:.6f}、經度 {pending_click['lon']:.6f}"
+                )
+            if is_outside:
+                solara.Warning("目前只支援屏東縣")
+
+            solara.InputText(label="地點名稱", value=pending_name, on_value=set_pending_name)
+            solara.Select(
+                label="地點類型",
+                values=地點類型選項,
+                value=pending_type,
+                on_value=set_pending_type,
+            )
+            solara.Button(
+                "新增地點",
+                color="primary",
+                on_click=add_place,
+                disabled=not pending_click or not pending_name.strip() or is_outside,
+            )
+
+            solara.Select(
+                label="出發地",
+                values=[""] + [place["name"] for place in places],
+                value=origin["name"] if origin else "",
+                on_value=lambda name: set_origin_id(
+                    next((place["id"] for place in places if place["name"] == name), "")
+                ),
+            )
+            solara.Select(
+                label="目的地",
+                values=[""] + [place["name"] for place in places],
+                value=destination["name"] if destination else "",
+                on_value=lambda name: set_destination_id(
+                    next((place["id"] for place in places if place["name"] == name), "")
+                ),
+            )
+            solara.Select(
+                label="搜尋半徑（公尺）",
+                values=搜尋半徑選項,
+                value=radius,
+                on_value=set_radius,
+            )
+
+        if places:
+            solara.Markdown("### 已保存地點")
+            for place in places:
+                with solara.Card(place["name"]):
+                    solara.InputText(
+                        label="地點名稱",
+                        value=place["name"],
+                        on_value=lambda name, place_id=place["id"]: rename_place(place_id, name),
+                    )
+                    solara.Markdown(
+                        f"類型：{place['type']}；緯度：{place['lat']:.6f}；經度：{place['lon']:.6f}"
+                    )
+                    solara.Button(
+                        "刪除",
+                        color="error",
+                        on_click=lambda place_id=place["id"]: delete_place(place_id),
+                    )
+
+        map_response = solara.use_memo(
+            lambda: _build_topic_map(
+                stations,
+                towns,
+                origin,
+                destination,
+                radius,
+                set_pending_click,
+            ),
+            dependencies=[origin_id, destination_id, radius, len(stations)],
+        )
+        with solara.Card("屏東縣地圖"):
+            solara.display(map_response)
+            solara.Markdown(
+                "橘色圓形為出發地直線搜尋範圍，藍色圓形為目的地直線搜尋範圍。"
+            )
+
+        if not origin or not destination:
+            solara.Info("請選擇出發地與目的地後搜尋。")
+            return
+
+        origin_results = _搜尋附近站點(stations, origin, radius)
+        destination_results = _搜尋附近站點(stations, destination, radius)
+        with solara.ColumnsResponsive(12, medium=6):
+            _顯示搜尋結果("出發地附近站點", origin_results, True)
+            _顯示搜尋結果("目的地附近站點", destination_results, False)
+
+        if allow_save:
+            def save_snapshot() -> None:
+                snapshot = {
+                    "id": datetime.now(TAIPEI_TZ).isoformat(),
+                    "saved_at": datetime.now(TAIPEI_TZ).isoformat(),
+                    "tdx_update_time": tdx_data_time,
+                    "stations": _站點記錄可序列化(stations),
+                }
+                next_snapshots = [snapshot] + snapshots
+                set_snapshots(next_snapshots)
+                save_all(places, next_snapshots)
+
+            solara.Button(
+                "保存目前車況",
+                color="primary",
+                on_click=save_snapshot,
+            )
+
+
+@solara.component
+def _專題即時頁():
+    """屏東縣 YouBike 專題即時查詢頁。"""
+    refresh_count = use_定時檢查(60)
+    static_response = solara.use_memo(_load_static_data_safe, dependencies=[])
+    tdx_result = solara.use_memo(
+        lambda: tdx.取得即時資料(COUNTY_CODE),
+        dependencies=[refresh_count],
+    )
+    if static_response["error"]:
+        solara.Error(f"讀取站點或鄉鎮界線失敗：{static_response['error']}")
+        return
+    static_result = static_response["data"]
+    stations = _prepare_current_stations(
+        tdx_result["表"],
+        static_result["stations"],
+        static_result["towns"],
+    )
+    _show_data_freshness(tdx_result)
+    source_title = (
+        f"**TDX UpdateTime**：{_display_time(tdx_result['資料時間'])}  \n"
+        f"**本次取得時間**：{_display_time(tdx_result['抓取時間'])}"
+    )
+    _專題搜尋頁(
+        stations=stations,
+        towns=static_result["towns"],
+        allow_save=True,
+        source_title=source_title,
+        tdx_data_time=tdx_result["資料時間"],
+        tdx_error=tdx_result["錯誤"],
+    )
+
+
+@solara.component
+def _瀏覽器快照頁():
+    """只讀瀏覽器保存的快照或 repo 隨附快照，不呼叫 TDX，也不自動輪詢。"""
+    static_response = solara.use_memo(_load_static_data_safe, dependencies=[])
+    saved_data, set_saved_data = solara.use_state({"places": [], "snapshots": []})
+    snapshots, set_snapshots = solara.use_state(saved_data["snapshots"])
+    selected_id, set_selected_id = solara.use_state("static")
+    storage_payload, set_storage_payload = solara.use_state(
+        {"action": "load", "key": 瀏覽器儲存鍵}
+    )
+
+    def merge_saved_data(data: dict[str, Any]) -> None:
+        set_saved_data(data)
+        set_snapshots(data.get("snapshots", []))
+
+    solara.Markdown(
+        "# 瀏覽器快照模式\n"
+        "此頁不呼叫 TDX、不自動輪詢；快照仍可重新選擇出發地、目的地與直線搜尋半徑。"
+    )
+    _瀏覽器儲存(storage_payload, merge_saved_data)
+
+    if static_response["error"]:
+        solara.Error(f"讀取站點或鄉鎮界線失敗：{static_response['error']}")
+        return
+    static_result = static_response["data"]
+
+    options = ["static"] + [snapshot["id"] for snapshot in snapshots]
+    if selected_id not in options:
+        set_selected_id("static")
+
+    def clear_all() -> None:
+        data = {"places": saved_data.get("places", []), "snapshots": []}
+        set_saved_data(data)
+        set_snapshots([])
+        set_selected_id("static")
+        set_storage_payload(
+            {"action": "save", "key": 瀏覽器儲存鍵, "data": data}
+        )
+
+    def delete_snapshot(snapshot_id: str) -> None:
+        next_snapshots = [
+            snapshot for snapshot in snapshots if snapshot["id"] != snapshot_id
+        ]
+        data = {"places": saved_data.get("places", []), "snapshots": next_snapshots}
+        set_saved_data(data)
+        set_snapshots(next_snapshots)
+        set_selected_id("static")
+        set_storage_payload(
+            {"action": "save", "key": 瀏覽器儲存鍵, "data": data}
+        )
+
+    static_label = "隨附開發快照（repo data/snapshot，非手動保存快照）"
+    snapshot_labels = [
+        f"{_display_time(snapshot['saved_at'])}（手動保存）"
+        for snapshot in snapshots
+    ]
+    label_to_id = {static_label: "static"}
+    label_to_id.update({
+        f"{_display_time(snapshot['saved_at'])}（手動保存）": snapshot["id"]
+        for snapshot in snapshots
+    })
+    select_options = [static_label] + snapshot_labels
+    selected_label = static_label
+    if selected_id != "static":
+        selected_snapshot = next(
+            (snapshot for snapshot in snapshots if snapshot["id"] == selected_id),
+            None,
+        )
+        if selected_snapshot:
+            selected_label = (
+                f"{_display_time(selected_snapshot['saved_at'])}（手動保存）"
+            )
+    solara.Select(
+        label="快照時間",
+        values=select_options,
+        value=selected_label,
+        on_value=lambda label: set_selected_id(label_to_id.get(label, "static")),
+    )
+
+    if snapshots:
+        solara.Button("清空全部快照", color="error", on_click=clear_all)
+        for snapshot in snapshots:
+            with solara.Card(_display_time(snapshot["saved_at"])):
+                solara.Markdown(
+                    f"實際保存時間：{_display_time(snapshot['saved_at'])}  \n"
+                    f"當時 TDX UpdateTime：{_display_time(snapshot.get('tdx_update_time'))}"
+                )
+                solara.Button(
+                    "刪除單筆",
+                    color="error",
+                    on_click=lambda snapshot_id=snapshot["id"]: delete_snapshot(snapshot_id),
+                )
+
+    if selected_id == "static":
+        static_tdx = tdx.取得隨附快照資料(COUNTY_CODE)
+        stations = _prepare_current_stations(
+            static_tdx["表"],
+            static_result["stations"],
+            static_result["towns"],
+        )
+        source_title = (
+            f"隨附開發快照；TDX UpdateTime：{_display_time(static_tdx['資料時間'])}"
+        )
+    else:
+        snapshot = next(
+            (item for item in snapshots if item["id"] == selected_id),
+            None,
+        )
+        if snapshot is None:
+            solara.Info("找不到選擇的快照。")
+            return
+        stations = pd.DataFrame(snapshot["stations"])
+        if "StationPosition.PositionLat" in stations:
+            stations["StationPosition.PositionLat"] = pd.to_numeric(
+                stations["StationPosition.PositionLat"], errors="coerce"
+            )
+        if "StationPosition.PositionLon" in stations:
+            stations["StationPosition.PositionLon"] = pd.to_numeric(
+                stations["StationPosition.PositionLon"], errors="coerce"
+            )
+        source_title = (
+            f"瀏覽器手動快照；實際保存時間：{_display_time(snapshot['saved_at'])}  \n"
+            f"當時 TDX UpdateTime：{_display_time(snapshot.get('tdx_update_time'))}"
+        )
+
+    _專題搜尋頁(
+        stations=stations,
+        towns=static_result["towns"],
+        allow_save=False,
+        source_title=source_title,
+        tdx_data_time=None,
+        tdx_error=None,
+    )
 
 
 def _show_data_freshness(result: dict[str, Any]) -> None:
@@ -763,7 +1404,7 @@ def _即時頁():
             solara.DataFrame(table, items_per_page=12, scrollable=True)
 
         solara.Markdown(
-                "頁面每 60 秒重新檢查全站共用快取；即時車況快取有效 10 分鐘，"
+                "頁面每 60 秒重新檢查全站共用快取；即時車況快取有效 5 分鐘，"
                 "因此檢查計時器不代表每 60 秒都會呼叫 TDX。地圖不載入底圖，只顯示鄉鎮界線與站點。"
         )
 
@@ -942,19 +1583,21 @@ def _歷史頁():
 
 @solara.component
 def Page():
-    """在即時頁與歷史頁之間切換。"""
-    頁面模式, 設頁面模式 = solara.use_state("即時監控")
-    solara.Title("屏東縣 YouBike 即時監控與歷史")
+    """在專題即時查詢、瀏覽器快照與歷史統計之間切換。"""
+    頁面模式, 設頁面模式 = solara.use_state("即時查詢")
+    solara.Title("屏東縣 YouBike 出發與目的地查詢")
     solara.Select(
         label="頁面",
-        values=["即時監控", "歷史頁"],
+        values=["即時查詢", "瀏覽器快照", "歷史頁"],
         value=頁面模式,
         on_value=設頁面模式,
     )
     if 頁面模式 == "歷史頁":
         _歷史頁()
+    elif 頁面模式 == "瀏覽器快照":
+        _瀏覽器快照頁()
     else:
-        _即時頁()
+        _專題即時頁()
 
 
 if __name__ == "__main__":
