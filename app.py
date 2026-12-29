@@ -743,6 +743,9 @@ def _專題搜尋頁(
     pending_click, set_pending_click = solara.use_state(None)
     pending_name, set_pending_name = solara.use_state("")
     pending_type, set_pending_type = solara.use_state("住家")
+    input_lat, set_input_lat = solara.use_state("")
+    input_lon, set_input_lon = solara.use_state("")
+    coordinate_error, set_coordinate_error = solara.use_state("")
     origin_id, set_origin_id = solara.use_state("")
     destination_id, set_destination_id = solara.use_state("")
     radius, set_radius = solara.use_state(500)
@@ -763,6 +766,24 @@ def _專題搜尋頁(
             {"action": "save", "key": 瀏覽器儲存鍵, "data": data}
         )
 
+    def apply_coordinates() -> None:
+        """驗證經緯度格式、座標範圍及屏東縣界線。"""
+        try:
+            lat = float(input_lat.strip())
+            lon = float(input_lon.strip())
+        except (AttributeError, ValueError):
+            set_coordinate_error("請輸入有效的數字經緯度。")
+            set_pending_click(None)
+            return
+
+        if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+            set_coordinate_error("緯度需介於 -90 至 90，經度需介於 -180 至 180。")
+            set_pending_click(None)
+            return
+
+        set_coordinate_error("")
+        set_pending_click({"lat": lat, "lon": lon})
+
     def add_place() -> None:
         if not pending_click:
             return
@@ -782,6 +803,9 @@ def _專題搜尋頁(
         save_all(next_places, snapshots)
         set_pending_name("")
         set_pending_click(None)
+        set_input_lat("")
+        set_input_lon("")
+        set_coordinate_error("")
 
     def rename_place(place_id: str, name: str) -> None:
         next_places = [
@@ -800,7 +824,6 @@ def _專題搜尋頁(
             set_destination_id("")
         save_all(next_places, snapshots)
 
-    place_options = [place["name"] for place in places]
     origin = next((place for place in places if place["id"] == origin_id), None)
     destination = next((place for place in places if place["id"] == destination_id), None)
     is_outside = bool(
@@ -825,15 +848,33 @@ def _專題搜尋頁(
         with solara.ColumnsResponsive(12, medium=6):
             solara.Markdown(
                 "### 新增地點\n"
-                "請先在地圖點選位置，再輸入名稱與類型。只支援屏東縣。"
+                "可在地圖點選位置，也可輸入緯度與經度；新增前必須位於屏東縣。"
             )
             if pending_click:
                 solara.Info(
                     f"已選位置：緯度 {pending_click['lat']:.6f}、經度 {pending_click['lon']:.6f}"
                 )
+            if coordinate_error:
+                solara.Warning(coordinate_error)
             if is_outside:
                 solara.Warning("目前只支援屏東縣")
 
+            solara.InputText(
+                label="緯度（例如 22.6820）",
+                value=input_lat,
+                on_value=set_input_lat,
+            )
+            solara.InputText(
+                label="經度（例如 120.4881）",
+                value=input_lon,
+                on_value=set_input_lon,
+            )
+            solara.Button(
+                "套用經緯度",
+                color="primary",
+                on_click=apply_coordinates,
+                disabled=not input_lat.strip() or not input_lon.strip(),
+            )
             solara.InputText(label="地點名稱", value=pending_name, on_value=set_pending_name)
             solara.Select(
                 label="地點類型",
