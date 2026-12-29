@@ -581,6 +581,11 @@ def _build_topic_map(
         )
 
     def handle_map_interaction(**content: Any) -> None:
+        """只處理明確的地圖點選事件，忽略縮放、拖曳與滑鼠移動。"""
+        interaction_type = content.get("type", content.get("event"))
+        if interaction_type not in ("click", "mouseclick"):
+            return
+
         lat = content.get("lat")
         lon = content.get("lon")
         if lat is None:
