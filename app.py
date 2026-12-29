@@ -782,7 +782,16 @@ def _專題搜尋頁(
             return
 
         set_coordinate_error("")
-        set_pending_click({"lat": lat, "lon": lon})
+        select_pending_location({"lat": lat, "lon": lon})
+
+    def select_pending_location(location: dict[str, Any]) -> None:
+        """地圖點選或經緯度套用後統一更新待新增地點與輸入欄位。"""
+        lat = float(location["lat"])
+        lon = float(location["lon"])
+        set_pending_click(location)
+        set_input_lat(f"{lat:.6f}")
+        set_input_lon(f"{lon:.6f}")
+        set_coordinate_error("")
 
     def add_place() -> None:
         if not pending_click:
@@ -846,49 +855,6 @@ def _專題搜尋頁(
             solara.Warning(storage_error)
 
         with solara.ColumnsResponsive(12, medium=6):
-            solara.Markdown(
-                "### 新增地點\n"
-                "可在地圖點選位置，也可輸入緯度與經度；新增前必須位於屏東縣。"
-            )
-            if pending_click:
-                solara.Info(
-                    f"已選位置：緯度 {pending_click['lat']:.6f}、經度 {pending_click['lon']:.6f}"
-                )
-            if coordinate_error:
-                solara.Warning(coordinate_error)
-            if is_outside:
-                solara.Warning("目前只支援屏東縣")
-
-            solara.InputText(
-                label="緯度（例如 22.6820）",
-                value=input_lat,
-                on_value=set_input_lat,
-            )
-            solara.InputText(
-                label="經度（例如 120.4881）",
-                value=input_lon,
-                on_value=set_input_lon,
-            )
-            solara.Button(
-                "套用經緯度",
-                color="primary",
-                on_click=apply_coordinates,
-                disabled=not input_lat.strip() or not input_lon.strip(),
-            )
-            solara.InputText(label="地點名稱", value=pending_name, on_value=set_pending_name)
-            solara.Select(
-                label="地點類型",
-                values=地點類型選項,
-                value=pending_type,
-                on_value=set_pending_type,
-            )
-            solara.Button(
-                "新增地點",
-                color="primary",
-                on_click=add_place,
-                disabled=not pending_click or not pending_name.strip() or is_outside,
-            )
-
             solara.Select(
                 label="出發地",
                 values=[""] + [place["name"] for place in places],
@@ -912,24 +878,6 @@ def _專題搜尋頁(
                 on_value=set_radius,
             )
 
-        if places:
-            solara.Markdown("### 已保存地點")
-            for place in places:
-                with solara.Card(place["name"]):
-                    solara.InputText(
-                        label="地點名稱",
-                        value=place["name"],
-                        on_value=lambda name, place_id=place["id"]: rename_place(place_id, name),
-                    )
-                    solara.Markdown(
-                        f"類型：{place['type']}；緯度：{place['lat']:.6f}；經度：{place['lon']:.6f}"
-                    )
-                    solara.Button(
-                        "刪除",
-                        color="error",
-                        on_click=lambda place_id=place["id"]: delete_place(place_id),
-                    )
-
         map_response = solara.use_memo(
             lambda: _build_topic_map(
                 stations,
@@ -937,7 +885,7 @@ def _專題搜尋頁(
                 origin,
                 destination,
                 radius,
-                set_pending_click,
+                select_pending_location,
             ),
             dependencies=[origin_id, destination_id, radius, len(stations)],
         )
@@ -947,15 +895,14 @@ def _專題搜尋頁(
                 "橘色圓形為出發地直線搜尋範圍，藍色圓形為目的地直線搜尋範圍。"
             )
 
-        if not origin or not destination:
+        if origin and destination:
+            origin_results = _搜尋附近站點(stations, origin, radius)
+            destination_results = _搜尋附近站點(stations, destination, radius)
+            with solara.ColumnsResponsive(12, medium=6):
+                _顯示搜尋結果("出發地附近站點", origin_results, True)
+                _顯示搜尋結果("目的地附近站點", destination_results, False)
+        else:
             solara.Info("請選擇出發地與目的地後搜尋。")
-            return
-
-        origin_results = _搜尋附近站點(stations, origin, radius)
-        destination_results = _搜尋附近站點(stations, destination, radius)
-        with solara.ColumnsResponsive(12, medium=6):
-            _顯示搜尋結果("出發地附近站點", origin_results, True)
-            _顯示搜尋結果("目的地附近站點", destination_results, False)
 
         if allow_save:
             def save_snapshot() -> None:
@@ -974,6 +921,76 @@ def _專題搜尋頁(
                 color="primary",
                 on_click=save_snapshot,
             )
+
+        with solara.Card("新增地點"):
+            solara.Markdown(
+                "可在地圖點選位置，也可輸入緯度與經度；新增前必須位於屏東縣。"
+            )
+            if pending_click:
+                solara.Info(
+                    f"已選位置：緯度 {pending_click['lat']:.6f}、經度 {pending_click['lon']:.6f}"
+                )
+            if coordinate_error:
+                solara.Warning(coordinate_error)
+            if is_outside:
+                solara.Warning("目前只支援屏東縣")
+
+            with solara.ColumnsResponsive(12, medium=6):
+                solara.InputText(
+                    label="緯度（例如 22.6820）",
+                    value=input_lat,
+                    on_value=set_input_lat,
+                    continuous_update=True,
+                )
+                solara.InputText(
+                    label="經度（例如 120.4881）",
+                    value=input_lon,
+                    on_value=set_input_lon,
+                    continuous_update=True,
+                )
+            solara.Button(
+                "套用經緯度",
+                color="primary",
+                on_click=apply_coordinates,
+                disabled=not input_lat.strip() or not input_lon.strip(),
+            )
+
+            with solara.ColumnsResponsive(12, medium=6):
+                solara.InputText(
+                    label="地點名稱",
+                    value=pending_name,
+                    on_value=set_pending_name,
+                )
+                solara.Select(
+                    label="地點類型",
+                    values=地點類型選項,
+                    value=pending_type,
+                    on_value=set_pending_type,
+                )
+            solara.Button(
+                "新增地點",
+                color="primary",
+                on_click=add_place,
+                disabled=not pending_click or not pending_name.strip() or is_outside,
+            )
+
+        if places:
+            solara.Markdown("### 已保存地點")
+            for place in places:
+                with solara.Card(place["name"]):
+                    solara.InputText(
+                        label="地點名稱",
+                        value=place["name"],
+                        on_value=lambda name, place_id=place["id"]: rename_place(place_id, name),
+                    )
+                    solara.Markdown(
+                        f"類型：{place['type']}；緯度：{place['lat']:.6f}；經度：{place['lon']:.6f}"
+                    )
+                    solara.Button(
+                        "刪除",
+                        color="error",
+                        on_click=lambda place_id=place["id"]: delete_place(place_id),
+                    )
 
 
 @solara.component
