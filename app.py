@@ -814,6 +814,7 @@ def _專題搜尋頁(
     origin_id, set_origin_id = solara.use_state("")
     destination_id, set_destination_id = solara.use_state("")
     radius, set_radius = solara.use_state(500)
+    applied_search, set_applied_search = solara.use_state(None)
     storage_error, set_storage_error = solara.use_state("")
     storage_payload, set_storage_payload = solara.use_state(
         {"action": "load", "key": 瀏覽器儲存鍵}
@@ -927,12 +928,38 @@ def _專題搜尋頁(
         set_custom_station_names(next_names)
         save_all(places, snapshots, next_names)
 
+    def run_search() -> None:
+        """把目前選擇的出發地、目的地與半徑套用到地圖和結果。"""
+        if not origin_id or not destination_id:
+            set_applied_search(None)
+            return
+        set_applied_search(
+            {
+                "origin_id": origin_id,
+                "destination_id": destination_id,
+                "radius": radius,
+            }
+        )
+
     origin = next((place for place in places if place["id"] == origin_id), None)
     destination = next((place for place in places if place["id"] == destination_id), None)
     is_outside = bool(
         pending_click
         and not _點是否在屏東縣(pending_click["lat"], pending_click["lon"], towns)
     )
+    applied_origin = None
+    applied_destination = None
+    applied_radius = 500
+    if applied_search:
+        applied_origin = next(
+            (place for place in places if place["id"] == applied_search["origin_id"]),
+            None,
+        )
+        applied_destination = next(
+            (place for place in places if place["id"] == applied_search["destination_id"]),
+            None,
+        )
+        applied_radius = applied_search["radius"]
 
     solara.Title("屏東縣 YouBike 出發與目的地查詢")
     with solara.Column(gap="12px", classes=["mobile-app"]):
@@ -971,21 +998,27 @@ def _專題搜尋頁(
                 value=radius,
                 on_value=set_radius,
             )
+            solara.Button(
+                "搜尋",
+                color="primary",
+                on_click=run_search,
+                disabled=not origin_id or not destination_id,
+            )
 
         map_response = solara.use_memo(
             lambda: _build_topic_map(
                 stations,
                 towns,
-                origin,
-                destination,
-                radius,
+                applied_origin,
+                applied_destination,
+                applied_radius,
                 select_pending_location,
                 custom_station_names,
             ),
             dependencies=[
-                origin_id,
-                destination_id,
-                radius,
+                applied_search["origin_id"] if applied_search else "",
+                applied_search["destination_id"] if applied_search else "",
+                applied_search["radius"] if applied_search else 500,
                 len(stations),
                 json.dumps(custom_station_names, ensure_ascii=False),
             ],
@@ -996,9 +1029,10 @@ def _專題搜尋頁(
                 "橘色圓形為出發地直線搜尋範圍，藍色圓形為目的地直線搜尋範圍。"
             )
 
-        if origin and destination:
-            origin_results = _搜尋附近站點(stations, origin, radius)
-            destination_results = _搜尋附近站點(stations, destination, radius)
+        if applied_origin and applied_destination:
+            solara.Info(f"已套用搜尋半徑：{applied_radius:,} 公尺（直線距離）")
+            origin_results = _搜尋附近站點(stations, applied_origin, applied_radius)
+            destination_results = _搜尋附近站點(stations, applied_destination, applied_radius)
             with solara.ColumnsResponsive(12, medium=6):
                 _顯示搜尋結果(
                     "出發地附近站點",
