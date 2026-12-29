@@ -66,8 +66,10 @@ export default {
             try {
                 const value = window.localStorage.getItem(this.payload.key);
                 this.stored_json = value || JSON.stringify({"places": [], "snapshots": [], "custom_station_names": {}});
+                this.storage_ready = true;
             } catch (error) {
                 this.error = "瀏覽器儲存讀取失敗：" + error.message;
+                this.storage_ready = true;
             }
         },
         保存資料(data) {
@@ -85,6 +87,7 @@ export default {
 """
     payload = traitlets.Dict(default_value={"action": "load", "key": 瀏覽器儲存鍵}).tag(sync=True)
     stored_json = traitlets.Unicode("").tag(sync=True)
+    storage_ready = traitlets.Bool(False).tag(sync=True)
     error = traitlets.Unicode("").tag(sync=True)
 
 
@@ -115,16 +118,19 @@ def _瀏覽器儲存(payload: dict, set_saved_data: Any, set_storage_error: Any 
     """把瀏覽器儲存結果同步回 Python 狀態。"""
     widget = solara.use_memo(lambda: _瀏覽器儲存Widget(), dependencies=[])
     stored_json = solara.use_trait_observe(widget, "stored_json")
+    storage_ready = solara.use_trait_observe(widget, "storage_ready")
     storage_error = solara.use_trait_observe(widget, "error")
 
     def sync_saved_data() -> None:
+        if not storage_ready or not stored_json:
+            return
         set_saved_data(_解析瀏覽器儲存(stored_json))
 
     def sync_storage_error() -> None:
         if set_storage_error is not None:
             set_storage_error(storage_error)
 
-    solara.use_effect(sync_saved_data, [stored_json])
+    solara.use_effect(sync_saved_data, [storage_ready, stored_json])
     solara.use_effect(sync_storage_error, [storage_error])
     solara.use_effect(lambda: setattr(widget, "payload", payload), [payload])
     solara.display(widget)
@@ -1187,7 +1193,13 @@ def _瀏覽器快照頁():
     )
 
     def merge_saved_data(data: dict[str, Any]) -> None:
-        set_saved_data(data)
+        set_saved_data(
+            {
+                "places": data.get("places", []),
+                "snapshots": data.get("snapshots", []),
+                "custom_station_names": data.get("custom_station_names", {}),
+            }
+        )
         set_snapshots(data.get("snapshots", []))
 
     solara.Markdown(
