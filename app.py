@@ -22,7 +22,7 @@ import plotly.graph_objects as go
 import solara
 import ipyvue
 import traitlets
-from ipyleaflet import Circle, FullScreenControl, GeoJSON, Marker, ScaleControl
+from ipyleaflet import Circle, FullScreenControl, GeoJSON, Marker, ScaleControl, TileLayer
 from shapely.geometry import Point
 
 import tdx
@@ -56,7 +56,7 @@ export default {
                     this.保存資料(payload.data);
                 } else if (payload.action === "clear") {
                     window.localStorage.removeItem(this.payload.key);
-                    this.stored_json = JSON.stringify({"places": [], "snapshots": []});
+                    this.stored_json = JSON.stringify({"places": [], "snapshots": [], "custom_station_names": {}});
                 }
             }
         }
@@ -65,7 +65,7 @@ export default {
         讀取資料() {
             try {
                 const value = window.localStorage.getItem(this.payload.key);
-                this.stored_json = value || JSON.stringify({"places": [], "snapshots": []});
+                this.stored_json = value || JSON.stringify({"places": [], "snapshots": [], "custom_station_names": {}});
             } catch (error) {
                 this.error = "瀏覽器儲存讀取失敗：" + error.message;
             }
@@ -88,21 +88,25 @@ export default {
     error = traitlets.Unicode("").tag(sync=True)
 
 
-def _解析瀏覽器儲存(text: str) -> dict[str, list]:
+def _解析瀏覽器儲存(text: str) -> dict[str, Any]:
     """解析瀏覽器 JSON；格式錯誤或欄位缺漏時一律回傳空地點與空快照。"""
     if not text:
-        return {"places": [], "snapshots": []}
+        return {"places": [], "snapshots": [], "custom_station_names": {}}
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, TypeError):
-        return {"places": [], "snapshots": []}
+        return {"places": [], "snapshots": [], "custom_station_names": {}}
     if not isinstance(data, dict):
-        return {"places": [], "snapshots": []}
+        return {"places": [], "snapshots": [], "custom_station_names": {}}
     places = data.get("places")
     snapshots = data.get("snapshots")
+    custom_station_names = data.get("custom_station_names")
     return {
         "places": places if isinstance(places, list) else [],
         "snapshots": snapshots if isinstance(snapshots, list) else [],
+        "custom_station_names": (
+            custom_station_names if isinstance(custom_station_names, dict) else {}
+        ),
     }
 
 
@@ -395,6 +399,13 @@ def _build_map(
     map_widget.remove_layer(map_widget.layers[0])
     map_widget.layout.width = "100%"
     map_widget.layout.height = "500px"
+    map_widget.add_layer(
+        TileLayer(
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            attribution='© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> 貢獻者',
+            name="OpenStreetMap",
+        )
+    )
 
     boundary_data = json.loads(towns.to_json())
 
@@ -503,6 +514,7 @@ def _build_topic_map(
     destination: dict[str, Any] | None,
     radius: int,
     set_map_click: Any,
+    custom_station_names: dict[str, str] | None = None,
 ) -> leafmap.Map:
     """建立專題地圖：縣界、站點、出發地、目的地及直線搜尋範圍。"""
     min_lon, min_lat, max_lon, max_lat = towns.total_bounds
@@ -511,6 +523,13 @@ def _build_topic_map(
     map_widget.remove_layer(map_widget.layers[0])
     map_widget.layout.width = "100%"
     map_widget.layout.height = "520px"
+    map_widget.add_layer(
+        TileLayer(
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            attribution='© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> 貢獻者',
+            name="OpenStreetMap",
+        )
+    )
 
     boundary_data = json.loads(towns.to_json())
 
@@ -529,9 +548,19 @@ def _build_topic_map(
             style_callback=boundary_style,
         )
     )
+    map_stations = stations.copy()
+    if custom_station_names:
+        map_stations["StationName.Zh_tw"] = map_stations.apply(
+            lambda row: custom_station_names.get(
+                str(row["StationUID"]),
+                str(row["StationName.Zh_tw"]),
+            ),
+            axis=1,
+        )
+
     map_widget.add_layer(
         GeoJSON(
-            data=_map_feature_collection(stations),
+            data=_map_feature_collection(map_stations),
             name=MAP_STATION_LAYER,
             point_style={"radius": 7},
             style_callback=lambda feature: {
@@ -705,7 +734,14 @@ def _站點記錄可序列化(stations: pd.DataFrame) -> list[dict[str, Any]]:
     return records
 
 
-def _顯示搜尋結果(title: str, table: pd.DataFrame, is_origin: bool) -> None:
+def _顯示搜尋結果(
+    title: str,
+    table: pd.DataFrame,
+    is_origin: bool,
+    custom_station_names: dict[str, str],
+    set_custom_station_name: Any,
+    restore_station_name: Any,
+) -> None:
     """顯示單一地點的直線距離站點結果。"""
     with solara.Card(title):
         solara.Markdown("依距離由近到遠排列")
@@ -716,19 +752,40 @@ def _顯示搜尋結果(title: str, table: pd.DataFrame, is_origin: bool) -> Non
         rows["距離"] = rows["直線距離公尺"].map(
             lambda value: f"{int(round(float(value))):,} 公尺"
         )
-        rows["站名"] = rows["StationName.Zh_tw"]
+        rows["站名"] = rows.apply(
+            lambda row: custom_station_names.get(
+                str(row["StationUID"]),
+                str(row["StationName.Zh_tw"]),
+            ),
+            axis=1,
+        )
         rows["可借車數"] = pd.to_numeric(rows["AvailableRentBikes"], errors="coerce")
         rows["可還車位"] = pd.to_numeric(rows["AvailableReturnBikes"], errors="coerce")
         rows["資料更新時間"] = rows["UpdateTime"].map(_display_time) if "UpdateTime" in rows else "未提供"
 
         for _, row in rows.iterrows():
-            with solara.Card(str(row["站名"])):
+            station_uid = str(row["StationUID"])
+            original_name = str(row["StationName.Zh_tw"])
+            current_name = str(row["站名"])
+            with solara.Card(current_name):
                 solara.Markdown(
                     f"- 距離：{row['距離']}（直線距離）\n"
                     f"- 可借車數：**{_availability_text(row['可借車數']) if is_origin else _availability_text(row['可借車數'])}**\n"
                     f"- 可還車位："
                     f"{'**' + _availability_text(row['可還車位']) + '**' if not is_origin else _availability_text(row['可還車位'])}\n"
                     f"- 資料更新時間：{row['資料更新時間']}"
+                )
+                solara.InputText(
+                    label="自訂站名",
+                    value=current_name,
+                    on_value=lambda name, uid=station_uid: set_custom_station_name(uid, name),
+                    continuous_update=True,
+                )
+                solara.Markdown(f"原始 TDX 站名：{original_name}")
+                solara.Button(
+                    "恢復原名",
+                    on_click=lambda uid=station_uid: restore_station_name(uid),
+                    disabled=station_uid not in custom_station_names,
                 )
 
 
@@ -745,6 +802,9 @@ def _專題搜尋頁(
     saved_data, set_saved_data = solara.use_state({"places": [], "snapshots": []})
     places, set_places = solara.use_state(saved_data["places"])
     snapshots, set_snapshots = solara.use_state(saved_data["snapshots"])
+    custom_station_names, set_custom_station_names = solara.use_state(
+        saved_data.get("custom_station_names", {})
+    )
     pending_click, set_pending_click = solara.use_state(None)
     pending_name, set_pending_name = solara.use_state("")
     pending_type, set_pending_type = solara.use_state("住家")
@@ -763,9 +823,22 @@ def _專題搜尋頁(
         set_saved_data(data)
         set_places(data.get("places", []))
         set_snapshots(data.get("snapshots", []))
+        set_custom_station_names(data.get("custom_station_names", {}))
 
-    def save_all(next_places: list[dict[str, Any]], next_snapshots: list[dict[str, Any]]) -> None:
-        data = {"places": next_places, "snapshots": next_snapshots}
+    def save_all(
+        next_places: list[dict[str, Any]],
+        next_snapshots: list[dict[str, Any]],
+        next_custom_station_names: dict[str, str] | None = None,
+    ) -> None:
+        data = {
+            "places": next_places,
+            "snapshots": next_snapshots,
+            "custom_station_names": (
+                custom_station_names
+                if next_custom_station_names is None
+                else next_custom_station_names
+            ),
+        }
         set_saved_data(data)
         set_storage_payload(
             {"action": "save", "key": 瀏覽器儲存鍵, "data": data}
@@ -838,6 +911,22 @@ def _專題搜尋頁(
             set_destination_id("")
         save_all(next_places, snapshots)
 
+    def set_custom_station_name(station_uid: str, name: str) -> None:
+        """保存站點卡片中的自訂站名；空白時不覆寫原始站名。"""
+        custom_name = name.strip()
+        if not custom_name:
+            return
+        next_names = {**custom_station_names, station_uid: custom_name}
+        set_custom_station_names(next_names)
+        save_all(places, snapshots, next_names)
+
+    def restore_station_name(station_uid: str) -> None:
+        """刪除單一站點的自訂站名，重新顯示 TDX 原始站名。"""
+        next_names = dict(custom_station_names)
+        next_names.pop(station_uid, None)
+        set_custom_station_names(next_names)
+        save_all(places, snapshots, next_names)
+
     origin = next((place for place in places if place["id"] == origin_id), None)
     destination = next((place for place in places if place["id"] == destination_id), None)
     is_outside = bool(
@@ -891,8 +980,15 @@ def _專題搜尋頁(
                 destination,
                 radius,
                 select_pending_location,
+                custom_station_names,
             ),
-            dependencies=[origin_id, destination_id, radius, len(stations)],
+            dependencies=[
+                origin_id,
+                destination_id,
+                radius,
+                len(stations),
+                json.dumps(custom_station_names, ensure_ascii=False),
+            ],
         )
         with solara.Card("屏東縣地圖"):
             solara.display(map_response)
@@ -904,8 +1000,22 @@ def _專題搜尋頁(
             origin_results = _搜尋附近站點(stations, origin, radius)
             destination_results = _搜尋附近站點(stations, destination, radius)
             with solara.ColumnsResponsive(12, medium=6):
-                _顯示搜尋結果("出發地附近站點", origin_results, True)
-                _顯示搜尋結果("目的地附近站點", destination_results, False)
+                _顯示搜尋結果(
+                    "出發地附近站點",
+                    origin_results,
+                    True,
+                    custom_station_names,
+                    set_custom_station_name,
+                    restore_station_name,
+                )
+                _顯示搜尋結果(
+                    "目的地附近站點",
+                    destination_results,
+                    False,
+                    custom_station_names,
+                    set_custom_station_name,
+                    restore_station_name,
+                )
         else:
             solara.Info("請選擇出發地與目的地後搜尋。")
 
@@ -1062,7 +1172,11 @@ def _瀏覽器快照頁():
         set_selected_id("static")
 
     def clear_all() -> None:
-        data = {"places": saved_data.get("places", []), "snapshots": []}
+        data = {
+            "places": saved_data.get("places", []),
+            "snapshots": [],
+            "custom_station_names": saved_data.get("custom_station_names", {}),
+        }
         set_saved_data(data)
         set_snapshots([])
         set_selected_id("static")
@@ -1074,7 +1188,11 @@ def _瀏覽器快照頁():
         next_snapshots = [
             snapshot for snapshot in snapshots if snapshot["id"] != snapshot_id
         ]
-        data = {"places": saved_data.get("places", []), "snapshots": next_snapshots}
+        data = {
+            "places": saved_data.get("places", []),
+            "snapshots": next_snapshots,
+            "custom_station_names": saved_data.get("custom_station_names", {}),
+        }
         set_saved_data(data)
         set_snapshots(next_snapshots)
         set_selected_id("static")
