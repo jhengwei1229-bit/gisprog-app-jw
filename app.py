@@ -34,7 +34,7 @@ COUNTY_CODE = "PingtungCounty"
 MAP_STATION_LAYER = "YouBike 站點（點擊查看）"
 地點類型選項 = ["住家", "學校", "捷運站", "公車站", "補習班", "其他"]
 搜尋半徑選項 = [100, 250, 500, 750, 1000]
-瀏覽器儲存鍵 = "pingtung-youbike-project-v1"
+瀏覽器儲存鍵 = "pingtung-youbike-project-v2"
 
 
 class _瀏覽器儲存Widget(ipyvue.VueTemplate):
@@ -56,7 +56,7 @@ export default {
                     this.保存資料(payload.data);
                 } else if (payload.action === "clear") {
                     window.localStorage.removeItem(this.payload.key);
-                    this.stored_json = JSON.stringify({"places": [], "snapshots": [], "custom_station_names": {}});
+                    this.stored_json = JSON.stringify({"places": [], "snapshots": [], "custom_station_names": {}, "favorite_station_uids": []});
                 }
             }
         }
@@ -65,7 +65,7 @@ export default {
         讀取資料() {
             try {
                 const value = window.localStorage.getItem(this.payload.key);
-                this.stored_json = value || JSON.stringify({"places": [], "snapshots": [], "custom_station_names": {}});
+                this.stored_json = value || JSON.stringify({"places": [], "snapshots": [], "custom_station_names": {}, "favorite_station_uids": []});
                 this.storage_ready = true;
             } catch (error) {
                 this.error = "瀏覽器儲存讀取失敗：" + error.message;
@@ -104,11 +104,15 @@ def _解析瀏覽器儲存(text: str) -> dict[str, Any]:
     places = data.get("places")
     snapshots = data.get("snapshots")
     custom_station_names = data.get("custom_station_names")
+    favorite_station_uids = data.get("favorite_station_uids")
     return {
         "places": places if isinstance(places, list) else [],
         "snapshots": snapshots if isinstance(snapshots, list) else [],
         "custom_station_names": (
             custom_station_names if isinstance(custom_station_names, dict) else {}
+        ),
+        "favorite_station_uids": (
+            favorite_station_uids if isinstance(favorite_station_uids, list) else []
         ),
     }
 
@@ -518,7 +522,8 @@ def _build_topic_map(
     towns: gpd.GeoDataFrame,
     origin: dict[str, Any] | None,
     destination: dict[str, Any] | None,
-    radius: int,
+    origin_radius: int,
+    destination_radius: int,
     set_map_click: Any,
     custom_station_names: dict[str, str] | None = None,
 ) -> leafmap.Map:
@@ -585,7 +590,7 @@ def _build_topic_map(
         map_widget.add_layer(
             Circle(
                 location=(lat, lon),
-                radius=radius,
+                radius=origin_radius,
                 color="#D55E00",
                 fill_color="#D55E00",
                 fill_opacity=0.10,
@@ -603,7 +608,7 @@ def _build_topic_map(
         map_widget.add_layer(
             Circle(
                 location=(lat, lon),
-                radius=radius,
+                radius=destination_radius,
                 color="#0072B2",
                 fill_color="#0072B2",
                 fill_opacity=0.10,
@@ -747,6 +752,8 @@ def _顯示搜尋結果(
     custom_station_names: dict[str, str],
     set_custom_station_name: Any,
     restore_station_name: Any,
+    favorite_station_uids: list[str],
+    toggle_favorite_station: Any,
 ) -> None:
     """顯示單一地點的直線距離站點結果。"""
     with solara.Card(title):
@@ -793,6 +800,11 @@ def _顯示搜尋結果(
                     on_click=lambda uid=station_uid: restore_station_name(uid),
                     disabled=station_uid not in custom_station_names,
                 )
+                solara.Button(
+                    "移除最愛" if station_uid in favorite_station_uids else "加入最愛",
+                    color="primary",
+                    on_click=lambda uid=station_uid: toggle_favorite_station(uid),
+                )
 
 
 @solara.component
@@ -805,11 +817,14 @@ def _專題搜尋頁(
     tdx_error: str | None = None,
 ):
     """處理地點管理、半徑搜尋、地圖與即時／瀏覽器快照結果。"""
-    saved_data, set_saved_data = solara.use_state({"places": [], "snapshots": []})
+    saved_data, set_saved_data = solara.use_state({"places": [], "snapshots": [], "favorite_station_uids": []})
     places, set_places = solara.use_state(saved_data["places"])
     snapshots, set_snapshots = solara.use_state(saved_data["snapshots"])
     custom_station_names, set_custom_station_names = solara.use_state(
         saved_data.get("custom_station_names", {})
+    )
+    favorite_station_uids, set_favorite_station_uids = solara.use_state(
+        saved_data.get("favorite_station_uids", [])
     )
     pending_click, set_pending_click = solara.use_state(None)
     pending_name, set_pending_name = solara.use_state("")
@@ -819,7 +834,8 @@ def _專題搜尋頁(
     coordinate_error, set_coordinate_error = solara.use_state("")
     origin_id, set_origin_id = solara.use_state("")
     destination_id, set_destination_id = solara.use_state("")
-    radius, set_radius = solara.use_state(500)
+    origin_radius, set_origin_radius = solara.use_state(500)
+    destination_radius, set_destination_radius = solara.use_state(500)
     applied_search, set_applied_search = solara.use_state(None)
     storage_error, set_storage_error = solara.use_state("")
     storage_payload, set_storage_payload = solara.use_state(
@@ -831,11 +847,13 @@ def _專題搜尋頁(
         set_places(data.get("places", []))
         set_snapshots(data.get("snapshots", []))
         set_custom_station_names(data.get("custom_station_names", {}))
+        set_favorite_station_uids(data.get("favorite_station_uids", []))
 
     def save_all(
         next_places: list[dict[str, Any]],
         next_snapshots: list[dict[str, Any]],
         next_custom_station_names: dict[str, str] | None = None,
+        next_favorite_station_uids: list[str] | None = None,
     ) -> None:
         data = {
             "places": next_places,
@@ -844,6 +862,11 @@ def _專題搜尋頁(
                 custom_station_names
                 if next_custom_station_names is None
                 else next_custom_station_names
+            ),
+            "favorite_station_uids": (
+                favorite_station_uids
+                if next_favorite_station_uids is None
+                else next_favorite_station_uids
             ),
         }
         set_saved_data(data)
@@ -934,6 +957,14 @@ def _專題搜尋頁(
         set_custom_station_names(next_names)
         save_all(places, snapshots, next_names)
 
+    def toggle_favorite_station(station_uid: str) -> None:
+        if station_uid in favorite_station_uids:
+            next_favorite_station_uids = [uid for uid in favorite_station_uids if uid != station_uid]
+        else:
+            next_favorite_station_uids = favorite_station_uids + [station_uid]
+        set_favorite_station_uids(next_favorite_station_uids)
+        save_all(places, snapshots, next_favorite_station_uids=next_favorite_station_uids)
+
     def run_search() -> None:
         """把目前選擇的出發地、目的地與半徑套用到地圖和結果。"""
         if not origin_id or not destination_id:
@@ -943,7 +974,8 @@ def _專題搜尋頁(
             {
                 "origin_id": origin_id,
                 "destination_id": destination_id,
-                "radius": radius,
+                "origin_radius": origin_radius,
+                "destination_radius": destination_radius,
             }
         )
 
@@ -955,7 +987,8 @@ def _專題搜尋頁(
     )
     applied_origin = None
     applied_destination = None
-    applied_radius = 500
+    applied_origin_radius = 500
+    applied_destination_radius = 500
     if applied_search:
         applied_origin = next(
             (place for place in places if place["id"] == applied_search["origin_id"]),
@@ -965,7 +998,8 @@ def _專題搜尋頁(
             (place for place in places if place["id"] == applied_search["destination_id"]),
             None,
         )
-        applied_radius = applied_search["radius"]
+        applied_origin_radius = applied_search.get("origin_radius", 500)
+        applied_destination_radius = applied_search.get("destination_radius", 500)
 
     solara.Title("屏東縣 YouBike 出發與目的地查詢")
     with solara.Column(gap="12px", classes=["mobile-app"]):
@@ -999,10 +1033,16 @@ def _專題搜尋頁(
                 ),
             )
             solara.Select(
-                label="搜尋半徑（公尺）",
+                label="出發地搜尋半徑（公尺）",
                 values=搜尋半徑選項,
-                value=radius,
-                on_value=set_radius,
+                value=origin_radius,
+                on_value=set_origin_radius,
+            )
+            solara.Select(
+                label="目的地搜尋半徑（公尺）",
+                values=搜尋半徑選項,
+                value=destination_radius,
+                on_value=set_destination_radius,
             )
             solara.Button(
                 "搜尋",
@@ -1017,14 +1057,16 @@ def _專題搜尋頁(
                 towns,
                 applied_origin,
                 applied_destination,
-                applied_radius,
+                applied_origin_radius,
+                applied_destination_radius,
                 select_pending_location,
                 custom_station_names,
             ),
             dependencies=[
                 applied_search["origin_id"] if applied_search else "",
                 applied_search["destination_id"] if applied_search else "",
-                applied_search["radius"] if applied_search else 500,
+                applied_search.get("origin_radius", 500) if applied_search else 500,
+                applied_search.get("destination_radius", 500) if applied_search else 500,
                 len(stations),
                 json.dumps(custom_station_names, ensure_ascii=False),
             ],
@@ -1036,9 +1078,12 @@ def _專題搜尋頁(
             )
 
         if applied_origin and applied_destination:
-            solara.Info(f"已套用搜尋半徑：{applied_radius:,} 公尺（直線距離）")
-            origin_results = _搜尋附近站點(stations, applied_origin, applied_radius)
-            destination_results = _搜尋附近站點(stations, applied_destination, applied_radius)
+            solara.Info(
+                f"已套用搜尋半徑：出發地 {applied_origin_radius:,} 公尺、"
+                f"目的地 {applied_destination_radius:,} 公尺（直線距離）"
+            )
+            origin_results = _搜尋附近站點(stations, applied_origin, applied_origin_radius)
+            destination_results = _搜尋附近站點(stations, applied_destination, applied_destination_radius)
             with solara.ColumnsResponsive(12, medium=6):
                 _顯示搜尋結果(
                     "出發地附近站點",
@@ -1047,6 +1092,8 @@ def _專題搜尋頁(
                     custom_station_names,
                     set_custom_station_name,
                     restore_station_name,
+                    favorite_station_uids,
+                    toggle_favorite_station,
                 )
                 _顯示搜尋結果(
                     "目的地附近站點",
@@ -1055,9 +1102,43 @@ def _專題搜尋頁(
                     custom_station_names,
                     set_custom_station_name,
                     restore_station_name,
+                    favorite_station_uids,
+                    toggle_favorite_station,
                 )
         else:
             solara.Info("請選擇出發地與目的地後搜尋。")
+
+        with solara.Card("我的最愛站點"):
+            if not favorite_station_uids:
+                solara.Info("尚未收藏站點；可在搜尋結果的站點卡片點「加入最愛」。")
+            else:
+                favorite_rows = stations[
+                    stations["StationUID"].astype(str).isin(favorite_station_uids)
+                ].copy()
+                if favorite_rows.empty:
+                    solara.Warning("目前沒有可顯示的收藏站點最新資料。")
+                for _, row in favorite_rows.iterrows():
+                    station_uid = str(row["StationUID"])
+                    original_name = str(row["StationName.Zh_tw"])
+                    current_name = custom_station_names.get(station_uid, original_name)
+                    with solara.Card(current_name):
+                        solara.Markdown(
+                            f"- 可借車數：**{_availability_text(row['AvailableRentBikes'])}**\n"
+                            f"- 可還車位：{_availability_text(row['AvailableReturnBikes'])}\n"
+                            f"- 資料更新時間：{_display_time(row.get('UpdateTime'))}"
+                        )
+                        solara.InputText(
+                            label="自訂站名",
+                            value=current_name,
+                            on_value=lambda name, uid=station_uid: set_custom_station_name(uid, name),
+                            continuous_update=True,
+                        )
+                        solara.Markdown(f"原始 TDX 站名：{original_name}")
+                        solara.Button(
+                            "移除最愛",
+                            color="error",
+                            on_click=lambda uid=station_uid: toggle_favorite_station(uid),
+                        )
 
         if allow_save:
             def save_snapshot() -> None:
@@ -1222,6 +1303,7 @@ def _瀏覽器快照頁():
             "places": saved_data.get("places", []),
             "snapshots": [],
             "custom_station_names": saved_data.get("custom_station_names", {}),
+            "favorite_station_uids": saved_data.get("favorite_station_uids", []),
         }
         set_saved_data(data)
         set_snapshots([])
@@ -1238,6 +1320,7 @@ def _瀏覽器快照頁():
             "places": saved_data.get("places", []),
             "snapshots": next_snapshots,
             "custom_station_names": saved_data.get("custom_station_names", {}),
+            "favorite_station_uids": saved_data.get("favorite_station_uids", []),
         }
         set_saved_data(data)
         set_snapshots(next_snapshots)
