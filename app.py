@@ -626,19 +626,37 @@ def _build_topic_map(
         if interaction_type not in ("click", "mouseclick"):
             return
 
-        lat = content.get("lat")
-        lon = content.get("lon")
-        if lat is None:
-            lat = content.get("latitude")
-        if lon is None:
-            lon = content.get("lng", content.get("longitude"))
-        coordinates = content.get("coordinates")
-        if (lat is None or lon is None) and isinstance(coordinates, (list, tuple)):
-            if len(coordinates) >= 2:
-                lon = lon if lon is not None else coordinates[0]
-                lat = lat if lat is not None else coordinates[1]
+        lat = content.get("lat", content.get("latitude"))
+        lon = content.get("lon", content.get("lng", content.get("longitude")))
+
+        candidates: list[tuple[float, float]] = []
         if lat is not None and lon is not None:
-            set_map_click({"lat": float(lat), "lon": float(lon)})
+            try:
+                lat_value = float(lat)
+                lon_value = float(lon)
+                candidates.extend([
+                    (lat_value, lon_value),
+                    (lon_value, lat_value),
+                ])
+            except (TypeError, ValueError):
+                pass
+
+        coordinates = content.get("coordinates")
+        if isinstance(coordinates, (list, tuple)) and len(coordinates) >= 2:
+            try:
+                first = float(coordinates[0])
+                second = float(coordinates[1])
+                candidates.extend([
+                    (second, first),
+                    (first, second),
+                ])
+            except (TypeError, ValueError):
+                pass
+
+        for candidate_lat, candidate_lon in candidates:
+            if _點是否在屏東縣(candidate_lat, candidate_lon, towns):
+                set_map_click({"lat": candidate_lat, "lon": candidate_lon})
+                break
 
     map_widget.on_interaction(handle_map_interaction)
     map_widget.add_control(ScaleControl(position="bottomleft"))
